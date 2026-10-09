@@ -192,6 +192,13 @@ pub fn serve(args: Args) -> Result<i32> {
                         s.client = Some(from); // roaming: follow the client to new addresses
                     }
                     s.last_contact = now;
+                    log(|| {
+                        format!(
+                            "from {from}: have={} input={} newest={newest}",
+                            up.have,
+                            up.input.len()
+                        )
+                    });
                     if let Some(input) = s.receive(up, now) {
                         let _ = to_pty.write_all(&input);
                     }
@@ -206,7 +213,18 @@ pub fn serve(args: Args) -> Result<i32> {
         }
 
         if let Some(to) = s.client {
-            for pkt in s.outgoing(now) {
+            let pkts = s.outgoing(now);
+            if !pkts.is_empty() {
+                log(|| {
+                    format!(
+                        "send {} datagram(s) state={} acked={}",
+                        pkts.len(),
+                        s.state,
+                        s.acked
+                    )
+                });
+            }
+            for pkt in pkts {
                 let _ = sock.send_to(&pkt, to);
             }
         }

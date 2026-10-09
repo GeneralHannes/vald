@@ -26,7 +26,28 @@ use crate::term::{self, Keyboard, RawMode};
 const HEARTBEAT: Duration = Duration::from_secs(10);
 /// How long without a word from the server before saying so on screen.
 const QUIET: Duration = Duration::from_secs(3);
-const FIRST_CONTACT: Duration = Duration::from_secs(5);
+const FIRST_CONTACT: Duration = Duration::from_secs(10);
+
+/// VALD_CLIENT_LOG=/path appends what the client sees, for debugging.
+fn log(msg: impl FnOnce() -> String) {
+    if let Some(path) = std::env::var_os("VALD_CLIENT_LOG")
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = writeln!(
+            f,
+            "{:?} {}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                % 100_000,
+            msg()
+        );
+    }
+}
 
 enum Ev {
     Key(Vec<u8>),
@@ -168,7 +189,15 @@ impl Client {
             cols: self.size.0,
         };
         let pkt = self.crypto.seal(&up.encode());
-        let _ = self.sock.send(&pkt);
+        let r = self.sock.send(&pkt);
+        log(|| {
+            format!(
+                "send have={} input={} -> {:?}",
+                up.have,
+                up.input.len(),
+                r.as_ref().map(|_| ()).map_err(|e| e.to_string())
+            )
+        });
         self.last_send = now;
     }
 
@@ -312,7 +341,14 @@ impl Client {
 
 pub fn run(link: &Link, command: Option<&str>, mode: Predict) -> Result<i32> {
     let (cols, rows) = term::size();
+    let t0 = Instant::now();
     let (ip, port, key) = start_server(link, rows, cols, command)?;
+    log(|| {
+        format!(
+            "server started in {} ms: {ip}:{port}",
+            t0.elapsed().as_millis()
+        )
+    });
     let sock = UdpSocket::bind(if ip.contains(':') {
         "[::]:0"
     } else {

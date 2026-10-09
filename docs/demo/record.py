@@ -32,12 +32,22 @@ def record(out, argv, steps, cols=64, rows=16, lag="150", env_extra=None, speed=
             for ch in val:
                 events.append([round(time.time()-t0, 4), "i", ch])
                 os.write(fd, ch.encode()); pump(random.uniform(*speed))
+        elif kind == "until":
+            # wait (up to 60 s) until the screen output contains `val`; mark that moment
+            import re
+            end = time.time() + 60
+            while time.time() < end and not re.search(val, "".join(e[2] for e in events[-200:] if e[1] == "o")):
+                pump(0.05)
+            events.append([round(time.time()-t0, 4), "m", "ready"])
         elif kind == "call":
             val(); pump(0.05)
         elif kind == "key":
             events.append([round(time.time()-t0, 4), "i", val])
             os.write(fd, val.encode()); pump(0.05)
     pump(0.5)
+    # Start the recording at the "ready" mark, if any: everything before plays instantly.
+    mark = next((e[0] for e in events if e[1] == "m"), 0.0)
+    events = [[max(0.0, round(e[0] - mark, 4)), e[1], e[2]] for e in events if e[1] != "m"]
     with open(out, "w") as f:
         f.write(json.dumps({"version": 2, "width": cols, "height": rows, "env": {"TERM": "xterm-256color"}}) + "\n")
         for e in events: f.write(json.dumps(e) + "\n")
