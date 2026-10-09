@@ -29,7 +29,7 @@ jobs:
         run: |
           name="vald-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/vald" LICENSE-MIT LICENSE-APACHE README.md "$name/"
+          cp "target/${{ matrix.target }}/release/vald" LICENSE README.md "$name/"
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: softprops/action-gh-release@v2

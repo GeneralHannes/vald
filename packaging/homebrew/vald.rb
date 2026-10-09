@@ -5,7 +5,7 @@ class Vald < Formula
   homepage "https://github.com/GeneralHannes/vald"
   url "https://github.com/GeneralHannes/vald/archive/refs/tags/v0.1.0.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
-  license any_of: ["MIT", "Apache-2.0"]
+  license "MIT"
   head "https://github.com/GeneralHannes/vald.git", branch: "main"
 
   depends_on "rust" => :build

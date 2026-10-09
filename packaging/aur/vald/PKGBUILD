@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Remote shell over ssh where typing is instant"
 arch=('x86_64' 'aarch64')
 url="https://github.com/GeneralHannes/vald"
-license=('MIT OR Apache-2.0')
+license=('MIT')
 depends=('gcc-libs' 'glibc' 'openssh')
 makedepends=('cargo')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
@@ -33,7 +33,7 @@ check() {
 package() {
   cd "$pkgname-$pkgver"
   install -Dm755 "target/release/$pkgname" -t "$pkgdir/usr/bin/"
-  install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
   install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
   install -Dm644 examples/config.toml -t "$pkgdir/usr/share/doc/$pkgname/examples/"
 }

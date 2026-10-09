@@ -64,7 +64,7 @@ if [ -z "$EPOCHSECONDS" ] || [ $((EPOCHSECONDS - ${__vald_saved:-0})) -gt 600 ];
 [ -n "$__vald_d" ] && ( for __p in "${__vald_d%/*}"/*.pid; do
     __o=${__p%.pid}; __k=$(cat "$__p" 2>/dev/null)
     if ! kill -0 "$__k" 2>/dev/null; then rm -f "$__o".*
-    elif ! kill -0 "$(cat "$__o.att" 2>/dev/null)" 2>/dev/null && [ -n "$(find "$__o.out" -mmin +1440 2>/dev/null)" ]; then kill "$__k"; rm -f "$__o".*; fi
+    elif ! kill -0 $(cut -d' ' -f1 "$__o.att" 2>/dev/null) 2>/dev/null && [ -n "$(find "$__o.out" -mmin +1440 2>/dev/null)" ]; then kill "$__k"; rm -f "$__o".*; fi
   done & ) >/dev/null 2>&1 </dev/null
 "#;
 
@@ -92,13 +92,19 @@ const SESSIONS: &str = r#""${XDG_CACHE_HOME:-$HOME/.cache}/vald/s""#;
 /// bash reads the whole `if` before running it, and `cat` takes over the input after.
 const LAUNCH: &str = r#"umask 077; __s=__SESSIONS__; __vald_d="$__s/$$.$RANDOM"
 if { [ -d "$__s" ] || mkdir -p "$__s"; } && mkfifo "$__vald_d.in" && : >"$__vald_d.out"; then
-  # set -m: a plain background job starts with Ctrl-C ignored, which every command run
-  # in the session would inherit; with job control on it doesn't.
-  set -m; ( trap '' HUP; export __vald_d; exec bash --noprofile --norc 0<>"$__vald_d.in" >>"$__vald_d.out" 2>&1 ) & set +m
-  echo $! >"$__vald_d.pid"; echo $$ >"$__vald_d.att"
+  # The session's shell is started from a subshell that exits at once, so it doesn't
+  # belong to this bridge (which a newer connection may kill). set -m: a plain
+  # background job starts with Ctrl-C ignored, which every command run in the
+  # session would inherit; with job control on it doesn't.
+  ( set -m; trap '' HUP; export __vald_d
+    bash --noprofile --norc 0<>"$__vald_d.in" >>"$__vald_d.out" 2>&1 &
+    echo $! >"$__vald_d.pid" )
+  exec 2>/dev/null
   printf '\036S %s\036\n' "$__vald_d"
   tail -c +1 -f "$__vald_d.out" & __t=$!
-  cat >"$__vald_d.in"; kill $__t 2>/dev/null; exit
+  cat <&0 >"$__vald_d.in" & __c=$!
+  echo "$$ $__t $__c" >"$__vald_d.att"
+  wait $__c; kill $__t; exit
 else
   printf '\036S \036\n'
 fi
@@ -119,11 +125,13 @@ pub fn attach(id: &str, from: u64) -> String {
     format!(
         r#"__vald_d={id}
 if ! [ -p "$__vald_d.in" ] || ! kill -0 "$(cat "$__vald_d.pid" 2>/dev/null)" 2>/dev/null; then printf '\036GONE\036\n'; exit; fi
-[ -f "$__vald_d.att" ] && {{ pkill -P "$(cat "$__vald_d.att")" 2>/dev/null; kill "$(cat "$__vald_d.att")" 2>/dev/null; }}
-echo $$ >"$__vald_d.att"
+exec 2>/dev/null
+[ -f "$__vald_d.att" ] && kill $(cat "$__vald_d.att")
 printf '\036S %s\036\n' "$__vald_d"
 tail -c +{start} -f "$__vald_d.out" & __t=$!
-cat >"$__vald_d.in"; kill $__t 2>/dev/null; exit
+cat <&0 >"$__vald_d.in" & __c=$!
+echo "$$ $__t $__c" >"$__vald_d.att"
+wait $__c; kill $__t; exit
 "#,
         id = crate::link::sq(id),
         start = from + 1

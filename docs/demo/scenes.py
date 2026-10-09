@@ -23,6 +23,23 @@ if only in (None, "mosh"):
     record(f"{D}/../nvim-mosh.cast", [f"{here}/mosh-demo.sh"], nvim, lag="0",
            speed=(0.06, 0.11))
 
+def drop_connection():
+    """What a network drop looks like to vald: its bridge to the session dies."""
+    import glob, signal
+    for att in glob.glob(f"{D}/home/.cache/vald/s/*.att"):
+        for pid in map(int, open(att).read().split()):  # bridge shell, its tail and cat
+            try: os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+
+if only == "roam":
+    import subprocess
+    reset()
+    roam = [("wait", 2.0), ("type", "cd shop"), ("key", "\r"), ("wait", 0.6),
+            ("type", "for i in 1 2 3 4 5 6 7 8; do echo step $i; sleep 0.6; done"), ("key", "\r"),
+            ("wait", 1.5), ("call", drop_connection), ("wait", 5.5),
+            ("type", "echo still in $(basename $PWD)"), ("key", "\r"), ("wait", 1.5)]
+    record(f"{D}/../roam.cast", [V], roam, cols=72, rows=18)
+
 if only not in (None, "shell"):
     sys.exit()
 reset()

@@ -32,6 +32,8 @@ def record(out, argv, steps, cols=64, rows=16, lag="150", env_extra=None, speed=
             for ch in val:
                 events.append([round(time.time()-t0, 4), "i", ch])
                 os.write(fd, ch.encode()); pump(random.uniform(*speed))
+        elif kind == "call":
+            val(); pump(0.05)
         elif kind == "key":
             events.append([round(time.time()-t0, 4), "i", val])
             os.write(fd, val.encode()); pump(0.05)

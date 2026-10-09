@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc="Remote shell over ssh where typing is instant (prebuilt binary)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/GeneralHannes/vald"
-license=('MIT OR Apache-2.0')
+license=('MIT')
 depends=('gcc-libs' 'glibc' 'openssh')
 provides=("$_name")
 conflicts=("$_name")
@@ -18,6 +18,6 @@ sha256sums_aarch64=('00000000000000000000000000000000000000000000000000000000000
 package() {
   cd "$_name-v$pkgver-$CARCH-unknown-linux-gnu"
   install -Dm755 "$_name" -t "$pkgdir/usr/bin/"
-  install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
   install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
 }

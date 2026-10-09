@@ -21,10 +21,16 @@ installed on the server: just `ssh` and `bash`. It has two modes:
 
 ![line mode: remote Tab completion, history, and nvim inside the same session](docs/demo/shell.gif)
 
-<sub>Both demos are real recordings of vald, with the network delay simulated
+![the network drops mid-command; vald reconnects and nothing is lost](docs/demo/roam.gif)
+
+<sub>All demos are real recordings of vald, with the network delay simulated
 (`VALD_LAG_MS`). See [`docs/demo`](docs/demo) to re-record them.</sub>
 
 ## Features
+
+- **Survives dropped connections.** Wi-Fi switch, laptop sleep, server-side hiccup: the
+  shell keeps running on the host, vald reconnects by itself, replays whatever was printed
+  meanwhile, and runs anything you typed while offline. Still nothing installed.
 
 - **Instant typing everywhere.** Local line editing in the shell; predictive echo in
   full-screen programs.
@@ -90,7 +96,7 @@ terminal bytes; slower links are simulated with `VALD_LAG_MS`.
 | key press to screen, loopback | 10 ms¹ | **0.07 ms** (line mode and tty) |
 | key press to screen, 100 / 300 ms round trip | 100 / 300 ms | **0.07 ms**² |
 | Enter to output (`echo`) | 8–11 ms | **0.6 ms** |
-| type a command at launch → its output | 464 ms³ | **6 ms** (connection open)⁴, **42 ms** (cold)⁵ |
+| type a command at launch → its output | 464 ms³ | **10 ms** (connection open)⁴, **42 ms** (cold)⁵ |
 | `vald run true` | 120 ms | **2.6 ms** (connection open), **39 ms** (cold)⁵ |
 | prompt on screen after launch | 120+ ms | **3 ms** |
 | `seq 1 500000` (3.4 MB of output) | 0.86 s | **0.45 s** |
@@ -162,8 +168,9 @@ wrong is ever drawn. A letter that was already on screen never counts as confirm
   they would over plain ssh.
 - Prediction covers typing and Backspace. Cursor movement, scrolling and deleting
   aren't predicted; they arrive at network speed.
-- Unlike mosh, vald runs over a normal ssh connection: it doesn't survive a change of
-  network or a laptop sleep.
+- Line mode survives dropped connections; full-terminal mode (`vald tty`) doesn't yet.
+- On very lossy links (25%+ packet loss) TCP stalls more than mosh's UDP: typing stays
+  instant, but output can lag behind mosh's.
 - The remote side needs bash (any version since 3.2, so stock macOS is fine). Unix only
   (Linux, macOS, BSD).
 
@@ -188,11 +195,12 @@ Once warmed up, both are instant. vald gets there a little sooner: it shows gues
 soon as the first one is confirmed, and it draws output the moment it arrives, while mosh
 paces its screen updates (up to 250 ms apart on a slow link).
 
-What mosh has that vald doesn't: **roaming** (it survives a network change or a laptop
-sleep, because it runs over UDP with its own protocol) and predicting more than typing.
-What vald has instead: **nothing to install on the server** and no UDP ports to open (it
-runs over your normal ssh), plus a line-mode shell with remote Tab completion and tools
-for working across machines.
+Both survive a network change or a laptop sleep (vald's line mode reattaches to the same
+shell and replays what you missed). Where mosh is still ahead: very lossy links, where
+its UDP protocol keeps the screen fresher, and predicting more than typing. What vald has
+instead: **nothing to install on the server** and no UDP ports to open (it runs over your
+normal ssh), a much faster start, and a line-mode shell with remote Tab completion and
+tools for working across machines.
 
 <sub>How the delay was simulated: 250 ms each way for both, via `VALD_LAG_MS` for vald
 and a UDP relay ([`udpdelay.py`](docs/demo/udpdelay.py)) between mosh-client and
@@ -200,4 +208,4 @@ mosh-server. Run [`docs/demo/render.sh`](docs/demo/render.sh) to reproduce.</sub
 
 ## License
 
-MIT or Apache-2.0, at your option.
+[MIT](LICENSE)
