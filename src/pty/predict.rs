@@ -24,7 +24,7 @@ use unicode_width::UnicodeWidthChar;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, clap::ValueEnum, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Predict {
-    /// Only when the connection is slow enough to notice (round trip over 30 ms)
+    /// Only when there's a delay worth hiding (round trip over 5 ms)
     #[default]
     Adaptive,
     /// Always
@@ -33,7 +33,10 @@ pub enum Predict {
     Never,
 }
 
-const SLOW: Duration = Duration::from_millis(30);
+/// Above this round trip, confirmed guesses are drawn. Low on purpose: a wrong guess is
+/// never shown, so drawing early costs nothing, while even ssh's own keystroke pacing
+/// (OpenSSH 9.5+ holds keys up to ~20 ms) is worth hiding.
+const SLOW: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone)]
 struct Guess {
@@ -138,6 +141,11 @@ impl Predictor {
             at: now,
             epoch: self.epoch,
         });
+    }
+
+    /// Are there guesses still waiting to be confirmed (so time matters)?
+    pub fn pending(&self) -> bool {
+        !self.guesses.is_empty()
     }
 
     /// Output from the other side has been applied to `screen`.
@@ -352,9 +360,22 @@ mod tests {
         let mut pr = Predictor::new(Predict::Adaptive);
         pr.typed(b"a", p.screen(), t);
         p.process(b"a");
-        pr.output(p.screen(), t + ms(5));
-        pr.typed(b"b", p.screen(), t + ms(6));
+        pr.output(p.screen(), t + ms(2));
+        pr.typed(b"b", p.screen(), t + ms(3));
         assert!(pr.visible().is_empty());
+    }
+
+    #[test]
+    fn adaptive_hides_ssh_keystroke_pacing() {
+        // ~10 ms round trip: a LAN plus OpenSSH's keystroke pacing. Worth hiding.
+        let t = Instant::now();
+        let mut p = screen(b"$ ");
+        let mut pr = Predictor::new(Predict::Adaptive);
+        pr.typed(b"a", p.screen(), t);
+        p.process(b"a");
+        pr.output(p.screen(), t + ms(10));
+        pr.typed(b"b", p.screen(), t + ms(11));
+        assert_eq!(pr.visible().len(), 1);
     }
 
     #[test]

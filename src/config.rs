@@ -32,6 +32,10 @@ pub struct Config {
     pub tty_commands: Vec<String>,
     /// Instant echo in full-screen programs: "adaptive" (default), "always" or "never".
     pub predict: Option<crate::pty::predict::Predict>,
+    /// OpenSSH 9.5+ sends typed keys on a ~20 ms clock so that someone watching the
+    /// network can't learn your typing rhythm. `false` turns that off: about 10 ms less
+    /// per key in `vald tty` on a fast link, at the cost of that privacy. Unset: ssh's default.
+    pub obscure_keystrokes: Option<bool>,
     /// How long the shared connection stays open when idle (ssh ControlPersist).
     #[serde(default = "default_persist")]
     pub persist: String,
@@ -94,6 +98,7 @@ ssh = "me@macbook.local"
 
 # optional:
 # predict = "adaptive"           # instant echo in vim etc: adaptive | always | never
+# obscure_keystrokes = false     # ~10 ms faster keys in `vald tty`, but typing rhythm is visible on the wire
 # persist = "4h"                 # keep the shared connection this long when idle
 # tty_commands = ["k9s", "mc"]   # more programs that need a real terminal
 "#;

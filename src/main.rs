@@ -78,10 +78,12 @@ fn main() -> ExitCode {
 fn real_main() -> Result<i32> {
     let cli = Cli::parse();
     let cfg = Config::load()?;
-    let link = |positional: &Option<String>| -> Result<Link> {
-        let wanted = positional.as_deref().or(cli.host.as_deref());
-        Ok(Link::new(cfg.resolve(wanted)?, &cfg.persist))
-    };
+    let link =
+        |positional: &Option<String>| -> Result<Link> {
+            let wanted = positional.as_deref().or(cli.host.as_deref());
+            Ok(Link::new(cfg.resolve(wanted)?, &cfg.persist)
+                .obscure_keystrokes(cfg.obscure_keystrokes))
+        };
 
     let predict = cli.predict.or(cfg.predict).unwrap_or_default();
 

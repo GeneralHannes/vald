@@ -95,7 +95,6 @@ enum Ev {
 }
 
 enum Mode {
-    Starting,
     Editing,
     Running,
     /// Waiting for completions of the word starting at this index.
@@ -206,6 +205,8 @@ struct Session<'a> {
     pid: String,
     home: String,
     dir: String,
+    /// Has the remote bash finished starting up (its first marker)?
+    greeted: bool,
     code: i32,
     prompt: String,
     prompt_width: usize,
@@ -533,6 +534,16 @@ impl Session<'_> {
                 self.home = home;
                 true
             }
+            Ev::Remote(Msg::Done { dir, .. }) if !self.greeted => {
+                // The remote bash's hello: now we know the real directory.
+                self.greeted = true;
+                self.dir = dir;
+                if matches!(self.mode, Mode::Editing) {
+                    self.update_prompt();
+                    self.redraw();
+                }
+                true
+            }
             Ev::Remote(Msg::Done { code, dir }) => {
                 self.code = code;
                 self.dir = dir;
@@ -612,10 +623,6 @@ pub fn run(link: &Link, tty_extra: &[String], predict: Predict) -> Result<i32> {
     let keyboard = Keyboard::spawn(move |b| tx_keys.send(Ev::Input(b)).is_ok());
 
     let raw = RawMode::on()?;
-    put(&format!(
-        "\x1b[2mconnecting to {}…\x1b[0m\r\n",
-        link.host.name
-    ));
 
     let history = History::for_host(&link.host.name);
     let mut ed = Editor::default();
@@ -624,7 +631,7 @@ pub fn run(link: &Link, tty_extra: &[String], predict: Predict) -> Result<i32> {
         link,
         tty_extra,
         to_bash,
-        mode: Mode::Starting,
+        mode: Mode::Editing,
         ed,
         history,
         pending: Vec::new(),
@@ -633,7 +640,10 @@ pub fn run(link: &Link, tty_extra: &[String], predict: Predict) -> Result<i32> {
         completions: Vec::new(),
         pid: String::new(),
         home: String::new(),
-        dir: String::new(),
+        // The remote bash starts in your home directory, so the prompt can show up
+        // before it says hello; anything typed meanwhile queues behind its setup.
+        dir: "~".into(),
+        greeted: false,
         code: 0,
         prompt: String::new(),
         prompt_width: 0,
@@ -644,6 +654,8 @@ pub fn run(link: &Link, tty_extra: &[String], predict: Predict) -> Result<i32> {
         tx,
         raw: Some(raw),
     };
+    s.update_prompt();
+    s.redraw();
 
     for ev in rx {
         if !s.event(ev) {

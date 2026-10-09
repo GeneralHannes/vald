@@ -61,8 +61,9 @@ vald up | status | down      # manage the shared connection
 ```
 
 `--predict adaptive|always|never` controls the predictive echo. `adaptive` (the
-default) only turns it on when the round trip is over 30 ms, so it stays out of the way
-on a LAN.
+default) turns it on once the round trip is over 5 ms. Wrong guesses are never shown, so
+there's no downside to drawing early, and it even hides the ~10 ms that OpenSSH 9.5+ adds
+to each key to obscure your typing rhythm, while keeping that protection on.
 
 In line mode:
 
@@ -78,6 +79,28 @@ In line mode:
 
 History is kept per host in `~/.local/state/vald/history/`. Lines starting with a
 space aren't saved.
+
+## Performance
+
+Measured over a real ssh connection to the same machine (OpenSSH 10, Linux), from raw
+terminal bytes; slower links are simulated with `VALD_LAG_MS`.
+
+| | plain `ssh` | vald |
+|---|---|---|
+| key press to screen, loopback | 10 ms¹ | **0.07 ms** (line mode and tty) |
+| key press to screen, 100 / 300 ms round trip | 100 / 300 ms | **0.07 ms**² |
+| Enter to output (`echo`) | 8–11 ms | **0.6 ms** |
+| type a command at launch → its output | 464 ms³ | **140 ms** |
+| prompt on screen after launch | 120+ ms | **3 ms** |
+| `seq 1 500000` (3.4 MB of output) | 0.86 s | **0.45 s** |
+| idle CPU wake-ups | – | **0** |
+
+¹ OpenSSH 9.5+ sends keys on a ~20 ms clock to hide your typing rhythm. vald keeps that
+protection on and hides the delay with prediction instead (`obscure_keystrokes = false`
+turns it off, if you prefer).
+² After the first key of each burst, which waits for one round trip to confirm.
+³ ssh starts your full interactive shell (`.zshrc` and all); vald loads your login
+environment and hands off to a lean bash.
 
 ## Configure
 

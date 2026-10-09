@@ -40,7 +40,53 @@ type KeySink = Box<dyn Fn(&[u8]) -> bool>;
 enum Ev {
     Key(Vec<u8>),
     Out(Vec<u8>),
+    Resize,
     Closed,
+}
+
+/// Where the SIGWINCH handler writes, or -1. A signal handler may only do very little;
+/// writing one byte to a pipe is the classic safe way to hand the news to a thread.
+static WINCH_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn on_winch(_: libc::c_int) {
+    let fd = WINCH_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        unsafe { libc::write(fd, b"w".as_ptr().cast(), 1) };
+    }
+}
+
+/// Turns window-size changes into `Ev::Resize`. Dropping it stops listening.
+struct Winch {
+    write: libc::c_int,
+}
+
+impl Winch {
+    fn listen(tx: mpsc::Sender<Ev>) -> Winch {
+        let mut fds = [0; 2];
+        unsafe { libc::pipe(fds.as_mut_ptr()) };
+        let (read, write) = (fds[0], fds[1]);
+        WINCH_FD.store(write, Ordering::SeqCst);
+        let handler = on_winch as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        unsafe { libc::signal(libc::SIGWINCH, handler) };
+        thread::spawn(move || {
+            let mut b = [0u8; 64];
+            while unsafe { libc::read(read, b.as_mut_ptr().cast(), b.len()) } > 0 {
+                if tx.send(Ev::Resize).is_err() {
+                    break;
+                }
+            }
+            unsafe { libc::close(read) };
+        });
+        Winch { write }
+    }
+}
+
+impl Drop for Winch {
+    fn drop(&mut self) {
+        unsafe { libc::signal(libc::SIGWINCH, libc::SIG_DFL) };
+        WINCH_FD.store(-1, Ordering::SeqCst);
+        unsafe { libc::close(self.write) };
+    }
 }
 
 fn winsize(cols: u16, rows: u16) -> libc::winsize {
@@ -253,6 +299,7 @@ pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished>
         None => Box::new(move |b| (&to_pty).write_all(b).is_ok()),
     };
 
+    let winch = Winch::listen(tx.clone());
     let raw = RawMode::on()?;
     let mut parser = vt100::Parser::new(rows, cols, 0);
     let mut ground = Ground::default();
@@ -262,7 +309,13 @@ pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished>
     let mut leftover = Vec::new();
 
     loop {
-        let ev = rx.recv_timeout(Duration::from_millis(40));
+        // Sleep until something happens. Only unconfirmed guesses need a clock (to
+        // expire them); otherwise an idle session wakes up for nothing.
+        let ev = if predictor.pending() {
+            rx.recv_timeout(Duration::from_millis(40))
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
         let now = Instant::now();
         let mut out = Vec::new();
         match ev {
@@ -291,11 +344,13 @@ pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished>
                 }
             }
             Ok(Ev::Closed) | Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {
+            Ok(Ev::Resize) => {
                 let now_size = term::size();
                 if now_size != size {
+                    overlay.erase(parser.screen(), &mut out);
                     size = now_size;
                     let ws = winsize(size.0, size.1);
+                    // The pty passes the new size on to ssh, which tells the other side.
                     unsafe {
                         libc::ioctl(
                             std::os::fd::AsRawFd::as_raw_fd(&master),
@@ -305,6 +360,8 @@ pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished>
                     };
                     parser.screen_mut().set_size(size.1, size.0);
                 }
+            }
+            Err(RecvTimeoutError::Timeout) => {
                 if predictor.check(parser.screen(), now) && ground.at_ground() {
                     overlay.erase(parser.screen(), &mut out);
                     overlay.draw(&predictor.visible(), parser.screen(), &mut out);
@@ -320,6 +377,7 @@ pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished>
     overlay.erase(parser.screen(), &mut out);
     term::put_bytes(&out);
     tidy(parser.screen());
+    drop(winch);
     drop(keyboard);
     while let Ok(ev) = rx.try_recv() {
         if let Ev::Key(bytes) = ev {

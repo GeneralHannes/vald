@@ -1,8 +1,7 @@
 //! The local terminal: raw mode, size, writing, and a keyboard reader thread.
 
 use std::io::{self, Write};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -46,58 +45,105 @@ pub fn put_bytes(b: &[u8]) {
 
 /// Reads the keyboard on its own thread and hands each burst of bytes to a callback.
 ///
-/// It can be paused (while a child process owns the terminal we must not steal its
-/// keys) and it stops when dropped. It only reads after poll() says input is waiting
-/// and it isn't paused, so a paused reader never swallows a keystroke.
+/// It sleeps in poll() until either a key arrives or we poke it through a pipe, so an
+/// idle session costs no wake-ups at all. It can be paused (while a child process owns
+/// the terminal we must not steal its keys): `pause` returns only once the reader is
+/// parked, so no keystroke meant for the child can be swallowed. It stops when dropped.
 pub struct Keyboard {
-    paused: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    shared: Arc<(Mutex<KbState>, Condvar)>,
+    poke: libc::c_int,
+}
+
+#[derive(Default)]
+struct KbState {
+    paused: bool,
+    stop: bool,
+    parked: bool,
 }
 
 impl Keyboard {
     pub fn spawn(mut on_bytes: impl FnMut(Vec<u8>) -> bool + Send + 'static) -> Keyboard {
-        let paused = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (p, s) = (paused.clone(), stop.clone());
+        let mut fds = [0; 2];
+        unsafe { libc::pipe(fds.as_mut_ptr()) };
+        let (wake, poke) = (fds[0], fds[1]);
+        let shared = Arc::new((Mutex::new(KbState::default()), Condvar::new()));
+        let sh = shared.clone();
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
-            while !s.load(Ordering::SeqCst) {
-                if p.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(10));
+            loop {
+                {
+                    let (lock, cv) = &*sh;
+                    let mut st = lock.lock().unwrap();
+                    while st.paused && !st.stop {
+                        st.parked = true;
+                        cv.notify_all();
+                        st = cv.wait(st).unwrap();
+                    }
+                    st.parked = false;
+                    if st.stop {
+                        break;
+                    }
+                }
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: 0,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                if unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) } <= 0 {
                     continue;
                 }
-                let mut pfd = libc::pollfd {
-                    fd: 0,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
-                if ready <= 0 || p.load(Ordering::SeqCst) || s.load(Ordering::SeqCst) {
-                    continue;
+                if pfds[1].revents != 0 {
+                    let mut b = [0u8; 64];
+                    unsafe { libc::read(wake, b.as_mut_ptr().cast(), b.len()) };
+                    continue; // re-check paused / stop before touching stdin
                 }
                 let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
                 if n <= 0 || !on_bytes(buf[..n as usize].to_vec()) {
                     break;
                 }
             }
+            unsafe { libc::close(wake) };
+            // Gone for good (stdin closed, or told to stop): never leave `pause` waiting.
+            let (lock, cv) = &*sh;
+            lock.lock().unwrap().stop = true;
+            cv.notify_all();
         });
-        Keyboard { paused, stop }
+        Keyboard { shared, poke }
     }
 
+    fn set(&self, f: impl FnOnce(&mut KbState)) {
+        let (lock, cv) = &*self.shared;
+        f(&mut lock.lock().unwrap());
+        cv.notify_all();
+        unsafe { libc::write(self.poke, b"!".as_ptr().cast(), 1) };
+    }
+
+    /// Stop reading stdin; returns once the reader has really stopped.
     pub fn pause(&self) {
-        self.paused.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(25)); // let an in-flight poll() time out
+        self.set(|s| s.paused = true);
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap();
+        while !st.parked && !st.stop {
+            st = cv.wait(st).unwrap();
+        }
     }
 
     pub fn resume(&self) {
-        self.paused.store(false, Ordering::SeqCst);
+        self.set(|s| s.paused = false);
     }
 }
 
 impl Drop for Keyboard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(25));
+        self.set(|s| s.stop = true);
+        unsafe { libc::close(self.poke) };
     }
 }
 

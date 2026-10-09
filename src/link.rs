@@ -11,6 +11,22 @@ use crate::config::Host;
 pub struct Link {
     pub host: Host,
     persist: String,
+    /// `Some(false)`: ask ssh not to pace keystrokes (see `obscure_keystrokes` in the config).
+    obscure_keystrokes: Option<bool>,
+}
+
+/// Does this ssh know `ObscureKeystrokeTiming` (OpenSSH 9.5+)? Older versions refuse to
+/// start when given an option they don't know, so ask once before using it.
+fn ssh_knows_obscure_keystrokes() -> bool {
+    static KNOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KNOWS.get_or_init(|| {
+        Command::new("ssh")
+            .args(["-G", "-o", "ObscureKeystrokeTiming=no", "localhost"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
 }
 
 /// Wrap `s` in single quotes for a POSIX shell: ' becomes '\''.
@@ -23,7 +39,13 @@ impl Link {
         Link {
             host,
             persist: persist.to_string(),
+            obscure_keystrokes: None,
         }
+    }
+
+    pub fn obscure_keystrokes(mut self, setting: Option<bool>) -> Link {
+        self.obscure_keystrokes = setting;
+        self
     }
 
     /// The "host" called `local` runs everything on this machine: handy for trying
@@ -33,7 +55,7 @@ impl Link {
     }
 
     fn mux_args(&self) -> Vec<String> {
-        vec![
+        let mut args: Vec<String> = vec![
             "-o".into(),
             "ControlMaster=auto".into(),
             // %C is a hash of user, host and port: short (macOS caps socket paths at 104 bytes).
@@ -41,7 +63,13 @@ impl Link {
             "ControlPath=~/.ssh/vald-%C".into(),
             "-o".into(),
             format!("ControlPersist={}", self.persist),
-        ]
+        ];
+        // On every call, not just tty ones: with a shared connection it's the process that
+        // opened the connection that sends the keystrokes, so it must carry the setting too.
+        if self.obscure_keystrokes == Some(false) && ssh_knows_obscure_keystrokes() {
+            args.extend(["-o".into(), "ObscureKeystrokeTiming=no".into()]);
+        }
+        args
     }
 
     /// `ssh` to the host with connection sharing on. `opts` (like -T, -t, -N) must come

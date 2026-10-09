@@ -144,6 +144,6 @@ pub fn bench(link: &Link) -> Result<i32> {
         shared += time(link.script(&[], "true"))?;
     }
     println!("fresh ssh connection : {:>4} ms per command", fresh / RUNS);
-    println!("vald (shared)      : {:>4} ms per command", shared / RUNS);
+    println!("vald (shared)        : {:>4} ms per command", shared / RUNS);
     Ok(0)
 }
