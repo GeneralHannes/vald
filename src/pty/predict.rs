@@ -38,13 +38,23 @@ pub enum Predict {
 /// (OpenSSH 9.5+ holds keys up to ~20 ms) is worth hiding.
 const SLOW: Duration = Duration::from_millis(5);
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    /// The cell will show this character.
+    Put(char),
+    /// The cell will be blank (Backspace at the end of a line).
+    Erase,
+    /// The cursor will be here (an arrow key).
+    Move,
+}
+
 #[derive(Debug, Clone)]
 struct Guess {
     row: u16,
     col: u16,
-    ch: char,
-    /// The cell already showed this character when we guessed: seeing it there later
-    /// proves nothing, so such a guess can never earn trust.
+    kind: Kind,
+    /// The screen already looked like this when we guessed: seeing it later proves
+    /// nothing, so such a guess can never earn trust.
     already: bool,
     at: Instant,
     epoch: u64,
@@ -56,10 +66,33 @@ pub struct Predictor {
     epoch: u64,
     /// Epochs with at least one confirmed guess: their guesses may be shown.
     trusted: BTreeSet<u64>,
-    /// After a control key, the cursor could be anywhere until output arrives.
+    /// After a key we can't predict, the cursor could be anywhere until output arrives.
     blind: bool,
+    /// Where the cursor will be after this epoch's guesses.
+    cursor: Option<(u16, u16)>,
     /// Smoothed round-trip time, learned from confirmed guesses.
     srtt: Option<Duration>,
+}
+
+fn blank(cell: Option<&vt100::Cell>) -> bool {
+    cell.is_none_or(|c| matches!(c.contents(), "" | " "))
+}
+
+/// Recognise the arrow keys in an escape sequence starting at `s[0] == ESC`.
+/// Returns (key, length): key 'C' right, 'D' left, None for anything else.
+fn escape(s: &[char]) -> (Option<char>, usize) {
+    match s.get(1) {
+        Some('[') | Some('O') => {}
+        Some(_) => return (None, 2), // Alt-something
+        None => return (None, 1),
+    }
+    let Some(end) = s.iter().skip(2).position(|c| ('@'..='~').contains(c)) else {
+        return (None, s.len());
+    };
+    let fin = s[2 + end];
+    let plain = end == 0; // no parameters: not Ctrl/Shift/Alt-arrow
+    let key = (plain && (fin == 'C' || fin == 'D')).then_some(fin);
+    (key, 3 + end)
 }
 
 impl Predictor {
@@ -70,6 +103,7 @@ impl Predictor {
             epoch: 0,
             trusted: BTreeSet::new(),
             blind: false,
+            cursor: None,
             srtt: None,
         }
     }
@@ -82,6 +116,23 @@ impl Predictor {
     fn new_epoch(&mut self) {
         self.epoch += 1;
         self.blind = true;
+        self.cursor = None;
+    }
+
+    /// Where the next guess goes: after this epoch's guesses, or at the real cursor.
+    fn here(&self, screen: &vt100::Screen) -> (u16, u16) {
+        self.cursor.unwrap_or_else(|| screen.cursor_position())
+    }
+
+    fn push(&mut self, row: u16, col: u16, kind: Kind, already: bool, now: Instant) {
+        self.guesses.push(Guess {
+            row,
+            col,
+            kind,
+            already,
+            at: now,
+            epoch: self.epoch,
+        });
     }
 
     /// The user typed `bytes` (already sent to the other side).
@@ -89,58 +140,100 @@ impl Predictor {
         if self.mode == Predict::Never {
             return;
         }
-        let text = String::from_utf8_lossy(bytes);
-        for ch in text.chars() {
+        let text: Vec<char> = String::from_utf8_lossy(bytes).chars().collect();
+        let mut i = 0;
+        while i < text.len() {
+            let ch = text[i];
+            i += 1;
             match ch {
                 '\x1b' => {
-                    // An escape sequence (arrow key, Alt-x...): the rest of this burst is part of it.
-                    self.new_epoch();
-                    return;
-                }
-                '\x7f' | '\x08' => {
-                    // Backspace: un-type our own last guess if it's on screen-to-be.
-                    if self.guesses.last().is_some_and(|g| g.epoch == self.epoch) {
-                        self.guesses.pop();
-                    } else {
-                        self.new_epoch();
+                    let (key, len) = escape(&text[i - 1..]);
+                    i += len - 1;
+                    match key {
+                        Some('D') => self.left(screen, now),
+                        Some('C') => self.right(screen, now),
+                        _ => self.new_epoch(),
                     }
                 }
+                '\x7f' | '\x08' => self.backspace(screen, now),
                 c if c.is_control() => self.new_epoch(),
-                c if c.width() == Some(1) => self.guess(c, screen, now),
+                c if c.width() == Some(1) => self.put(c, screen, now),
                 _ => self.new_epoch(), // wide or zero-width characters: don't try
             }
         }
     }
 
-    fn guess(&mut self, ch: char, screen: &vt100::Screen, now: Instant) {
-        if self.blind || screen.hide_cursor() {
+    /// Can we guess at all right now?
+    fn able(&self, screen: &vt100::Screen) -> bool {
+        !self.blind && !screen.hide_cursor()
+    }
+
+    fn put(&mut self, ch: char, screen: &vt100::Screen, now: Instant) {
+        if !self.able(screen) {
             return;
         }
         let (rows, cols) = screen.size();
-        let (row, col) = match self.guesses.last() {
-            Some(g) if g.epoch == self.epoch => (g.row, g.col + 1),
-            _ => screen.cursor_position(),
-        };
+        let (row, col) = self.here(screen);
         // Stay off the last column: wrapping there is the terminal's business.
         if row >= rows || col + 1 >= cols {
+            self.new_epoch();
             return;
         }
-        if let Some(cell) = screen.cell(row, col)
-            && (cell.is_wide() || cell.is_wide_continuation())
+        let cell = screen.cell(row, col);
+        if cell.is_some_and(|c| c.is_wide() || c.is_wide_continuation()) {
+            self.new_epoch();
+            return;
+        }
+        let already = cell.is_some_and(|c| c.contents().chars().eq(std::iter::once(ch)));
+        self.push(row, col, Kind::Put(ch), already, now);
+        self.cursor = Some((row, col + 1));
+    }
+
+    fn backspace(&mut self, screen: &vt100::Screen, now: Instant) {
+        // Un-type our own last guess, if that's what's right before the cursor.
+        if let Some(g) = self.guesses.last()
+            && g.epoch == self.epoch
+            && matches!(g.kind, Kind::Put(_))
+            && self.cursor == Some((g.row, g.col + 1))
         {
+            let (row, col) = (g.row, g.col);
+            self.guesses.pop();
+            self.cursor = Some((row, col));
             return;
         }
-        let already = screen
-            .cell(row, col)
-            .is_some_and(|c| c.contents().chars().eq(std::iter::once(ch)));
-        self.guesses.push(Guess {
-            row,
-            col,
-            ch,
-            already,
-            at: now,
-            epoch: self.epoch,
-        });
+        if !self.able(screen) {
+            return self.new_epoch();
+        }
+        // At the end of a line, Backspace blanks the last character. (In the middle, the
+        // rest of the line would shift left: not something we guess.)
+        let (row, col) = self.here(screen);
+        let (_, cols) = screen.size();
+        let end_of_line = (col..cols).all(|c| blank(screen.cell(row, c)));
+        if col == 0 || !end_of_line || blank(screen.cell(row, col - 1)) {
+            return self.new_epoch();
+        }
+        self.push(row, col - 1, Kind::Erase, false, now);
+        self.cursor = Some((row, col - 1));
+    }
+
+    fn left(&mut self, screen: &vt100::Screen, now: Instant) {
+        let (row, col) = self.here(screen);
+        if !self.able(screen) || col == 0 {
+            return self.new_epoch();
+        }
+        self.push(row, col - 1, Kind::Move, false, now);
+        self.cursor = Some((row, col - 1));
+    }
+
+    fn right(&mut self, screen: &vt100::Screen, now: Instant) {
+        let (row, col) = self.here(screen);
+        let (_, cols) = screen.size();
+        // Only within existing text: past its end, editors and readline don't move.
+        if !self.able(screen) || col + 2 >= cols || blank(screen.cell(row, col)) {
+            return self.new_epoch();
+        }
+        self.push(row, col + 1, Kind::Move, false, now);
+        self.cursor = Some((row, col + 1));
     }
 
     /// Are there guesses still waiting to be confirmed (so time matters)?
@@ -152,6 +245,10 @@ impl Predictor {
     pub fn output(&mut self, screen: &vt100::Screen, now: Instant) {
         self.blind = false;
         self.check(screen, now);
+        // With nothing left in flight, the real cursor is the truth again.
+        if !self.guesses.iter().any(|g| g.epoch == self.epoch) {
+            self.cursor = None;
+        }
     }
 
     /// How long a guess may stay unconfirmed: a bit more than one round trip.
@@ -167,23 +264,30 @@ impl Predictor {
     /// Compare guesses with the real screen. Returns true if anything changed.
     pub fn check(&mut self, screen: &vt100::Screen, now: Instant) -> bool {
         let (cur_row, cur_col) = screen.cursor_position();
+        // Programs hide the cursor while they redraw (nvim's status line, say); where it
+        // is meanwhile means nothing, so contradictions are only judged when it's shown.
+        let settled = !screen.hide_cursor();
         let timeout = self.timeout();
         let trusted_timeout = (timeout * 4).max(Duration::from_millis(1500));
         let mut confirmed = Vec::new();
         let mut neutral = Vec::new();
         let mut failed = BTreeSet::new();
         for (i, g) in self.guesses.iter().enumerate() {
-            let cell = screen
-                .cell(g.row, g.col)
-                .map(|c| c.contents())
-                .unwrap_or("");
-            let mut chars = cell.chars();
-            let matches = chars.next() == Some(g.ch) && chars.next().is_none();
-            let passed = cur_row == g.row && cur_col > g.col;
+            let cell = screen.cell(g.row, g.col);
+            let matches = match g.kind {
+                Kind::Put(ch) => cell.is_some_and(|c| c.contents().chars().eq(std::iter::once(ch))),
+                Kind::Erase => blank(cell),
+                Kind::Move => (cur_row, cur_col) == (g.row, g.col),
+            };
+            // The cursor went past this cell, or left its row, without our letter there.
+            let contradicted = settled
+                && !matches
+                && matches!(g.kind, Kind::Put(_) | Kind::Erase)
+                && (cur_col > g.col || cur_row != g.row);
             // A guess already on screen (trusted epoch) is only given up on for being late
             // after much longer: on a lossy link the echo can simply be held up by a resend,
-            // and lateness alone isn't evidence the guess was wrong. Contradictions still
-            // end it at once. Hidden guesses use the short timeout.
+            // and lateness alone isn't evidence the guess was wrong. Hidden guesses use the
+            // short timeout.
             let limit = if self.trusted.contains(&g.epoch) {
                 trusted_timeout
             } else {
@@ -191,15 +295,25 @@ impl Predictor {
             };
             let late = now.duration_since(g.at) > limit;
             if g.already {
-                // This cell proves nothing either way: drop the guess once it's moot.
-                if passed || late || !matches {
+                if contradicted || late || !matches {
                     neutral.push(i);
                 }
             } else if matches {
                 confirmed.push(i);
-            } else if passed || late {
-                // The cursor went past this cell and it isn't our letter, or it's taking too long.
+            } else if contradicted || late {
                 failed.insert(g.epoch);
+            }
+        }
+        // A cursor move followed by a confirmed guess was clearly processed too, even if
+        // the cursor had already moved on by the time we looked.
+        for (i, g) in self.guesses.iter().enumerate() {
+            if g.kind == Kind::Move
+                && !confirmed.contains(&i)
+                && confirmed
+                    .iter()
+                    .any(|&j| j > i && self.guesses[j].epoch == g.epoch)
+            {
+                confirmed.push(i);
             }
         }
         if confirmed.is_empty() && failed.is_empty() && neutral.is_empty() {
@@ -207,11 +321,13 @@ impl Predictor {
         }
         for &i in &confirmed {
             let g = &self.guesses[i];
-            let sample = now.duration_since(g.at);
-            self.srtt = Some(match self.srtt {
-                None => sample,
-                Some(s) => (s * 7 + sample) / 8,
-            });
+            if g.kind != Kind::Move {
+                let sample = now.duration_since(g.at);
+                self.srtt = Some(match self.srtt {
+                    None => sample,
+                    Some(s) => (s * 7 + sample) / 8,
+                });
+            }
             if !failed.contains(&g.epoch) {
                 self.trusted.insert(g.epoch);
             }
@@ -223,6 +339,10 @@ impl Predictor {
             i += 1;
             keep
         });
+        if failed.contains(&self.epoch) {
+            self.cursor = None;
+            self.blind = true; // wait for the next output to know where things stand
+        }
         for e in failed {
             self.trusted.remove(&e);
         }
@@ -241,7 +361,7 @@ impl Predictor {
         }
     }
 
-    /// The guesses to draw now: (row, col, char).
+    /// The cells to draw now: (row, col, char), a blank for an erase.
     pub fn visible(&self) -> Vec<(u16, u16, char)> {
         if !self.showing() {
             return Vec::new();
@@ -249,8 +369,20 @@ impl Predictor {
         self.guesses
             .iter()
             .filter(|g| self.trusted.contains(&g.epoch))
-            .map(|g| (g.row, g.col, g.ch))
+            .filter_map(|g| match g.kind {
+                Kind::Put(ch) => Some((g.row, g.col, ch)),
+                Kind::Erase => Some((g.row, g.col, ' ')),
+                Kind::Move => None,
+            })
             .collect()
+    }
+
+    /// Where to show the cursor, if our guesses move it.
+    pub fn visible_cursor(&self) -> Option<(u16, u16)> {
+        let ours = self.guesses.iter().any(|g| g.epoch == self.epoch);
+        (self.showing() && ours && self.trusted.contains(&self.epoch))
+            .then_some(self.cursor)
+            .flatten()
     }
 }
 
@@ -354,6 +486,92 @@ mod tests {
         p.process(b"bc");
         pr.output(p.screen(), t + ms(700));
         assert!(pr.visible().is_empty()); // confirmed, nothing left to draw
+    }
+
+    /// A trusted epoch at a "$ " prompt with "abc" typed and echoed.
+    fn typed_abc() -> (vt100::Parser, Predictor, Instant) {
+        let t = Instant::now();
+        let mut p = screen(b"$ ");
+        let mut pr = Predictor::new(Predict::Always);
+        pr.typed(b"abc", p.screen(), t);
+        p.process(b"abc");
+        pr.output(p.screen(), t + ms(100));
+        (p, pr, t)
+    }
+
+    #[test]
+    fn arrows_move_the_cursor_instantly() {
+        let (p, mut pr, t) = typed_abc();
+        pr.typed(b"\x1b[D\x1b[D", p.screen(), t + ms(110));
+        assert_eq!(pr.visible_cursor(), Some((0, 3))); // on the 'b'
+        pr.typed(b"\x1b[C", p.screen(), t + ms(120));
+        assert_eq!(pr.visible_cursor(), Some((0, 4)));
+    }
+
+    #[test]
+    fn typing_after_an_arrow_stays_instant() {
+        let (mut p, mut pr, t) = typed_abc();
+        pr.typed(b"\x1b[DX", p.screen(), t + ms(110));
+        assert_eq!(pr.visible(), vec![(0, 4, 'X')]);
+        assert_eq!(pr.visible_cursor(), Some((0, 5)));
+        p.process(b"\x08Xc\x08"); // readline: insert X before c, cursor after X
+        pr.output(p.screen(), t + ms(210));
+        assert!(pr.visible().is_empty()); // confirmed
+    }
+
+    #[test]
+    fn backspace_at_end_of_line_erases_instantly() {
+        let (mut p, mut pr, t) = typed_abc();
+        pr.typed(b"\x7f", p.screen(), t + ms(110));
+        assert_eq!(pr.visible(), vec![(0, 4, ' ')]);
+        assert_eq!(pr.visible_cursor(), Some((0, 4)));
+        p.process(b"\x08 \x08");
+        pr.output(p.screen(), t + ms(210));
+        assert!(pr.visible().is_empty());
+    }
+
+    #[test]
+    fn right_arrow_past_the_end_is_not_guessed() {
+        let (p, mut pr, t) = typed_abc();
+        pr.typed(b"\x1b[C", p.screen(), t + ms(110)); // nothing to the right of "abc"
+        assert_eq!(pr.visible_cursor(), None);
+    }
+
+    #[test]
+    fn ctrl_arrows_are_not_guessed() {
+        let (p, mut pr, t) = typed_abc();
+        pr.typed(b"\x1b[1;5D", p.screen(), t + ms(110)); // word left: who knows where
+        assert_eq!(pr.visible_cursor(), None);
+        pr.typed(b"x", p.screen(), t + ms(111));
+        assert!(pr.visible().is_empty()); // blind until output
+    }
+
+    #[test]
+    fn vim_normal_mode_after_arrows_is_still_clean() {
+        // Arrows earn trust in vim, then Esc+`j` (move down). `j` must not stay drawn.
+        let t = Instant::now();
+        let mut p = screen(b"one\r\ntwo\x1b[1;3H");
+        let mut pr = Predictor::new(Predict::Always);
+        pr.typed(b"\x1b[D", p.screen(), t);
+        p.process(b"\x1b[1;2H");
+        pr.output(p.screen(), t + ms(100)); // the move is confirmed: epoch trusted
+        pr.typed(b"j", p.screen(), t + ms(110)); // still the same epoch
+        p.process(b"\x1b[2;2H"); // vim moved down a line; no 'j' anywhere
+        pr.output(p.screen(), t + ms(210));
+        assert!(pr.visible().is_empty());
+    }
+
+    #[test]
+    fn hidden_cursor_redraws_are_not_contradictions() {
+        // nvim hides the cursor and visits the status line while redrawing.
+        let (mut p, mut pr, t) = typed_abc();
+        pr.typed(b"d", p.screen(), t + ms(110));
+        p.process(b"\x1b[?25l\x1b[5;1Hstatus");
+        pr.output(p.screen(), t + ms(150));
+        assert_eq!(pr.visible(), vec![(0, 5, 'd')]); // still shown
+        p.process(b"\x1b[1;6Hd\x1b[?25h");
+        pr.output(p.screen(), t + ms(210));
+        assert!(pr.visible().is_empty()); // and now confirmed
     }
 
     #[test]

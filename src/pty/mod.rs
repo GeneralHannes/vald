@@ -184,26 +184,35 @@ fn sgr(cell: &vt100::Cell) -> String {
 #[derive(Default)]
 struct Overlay {
     cells: Vec<(u16, u16)>,
+    /// We moved the cursor away from where the real screen has it.
+    moved: bool,
 }
 
 impl Overlay {
     /// Put the covered cells back, then the cursor and pen where the real screen has them.
     fn erase(&mut self, screen: &vt100::Screen, out: &mut Vec<u8>) {
-        if self.cells.is_empty() {
+        if self.cells.is_empty() && !self.moved {
             return;
         }
         for (r, c) in self.cells.drain(..) {
             out.extend(cell_bytes(screen, r, c).as_bytes());
         }
+        self.moved = false;
         out.extend(screen.attributes_formatted());
         let (r, c) = screen.cursor_position();
         out.extend(format!("\x1b[{};{}H", r + 1, c + 1).as_bytes());
     }
 
-    fn draw(&mut self, guesses: &[(u16, u16, char)], screen: &vt100::Screen, out: &mut Vec<u8>) {
-        let Some(&(last_r, last_c, _)) = guesses.last() else {
+    fn draw(
+        &mut self,
+        guesses: &[(u16, u16, char)],
+        cursor: Option<(u16, u16)>,
+        screen: &vt100::Screen,
+        out: &mut Vec<u8>,
+    ) {
+        if guesses.is_empty() && cursor.is_none() {
             return;
-        };
+        }
         for &(r, c, ch) in guesses {
             // Look like the text it continues: the cell to the left (or the cell itself
             // at the start of a line), not whatever the program last drew elsewhere.
@@ -215,8 +224,10 @@ impl Overlay {
             self.cells.push((r, c));
         }
         out.extend(screen.attributes_formatted()); // the program's own pen, as it left it
-        // The cursor sits after the last guess, where the real one will end up.
-        out.extend(format!("\x1b[{};{}H", last_r + 1, last_c + 2).as_bytes());
+        // The cursor goes where our guesses put it, or back where the real one is.
+        let (r, c) = cursor.unwrap_or_else(|| screen.cursor_position());
+        out.extend(format!("\x1b[{};{}H", r + 1, c + 1).as_bytes());
+        self.moved = true;
     }
 }
 
@@ -330,7 +341,12 @@ pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished>
                 predictor.typed(&bytes, parser.screen(), now);
                 if ground.at_ground() {
                     overlay.erase(parser.screen(), &mut out);
-                    overlay.draw(&predictor.visible(), parser.screen(), &mut out);
+                    overlay.draw(
+                        &predictor.visible(),
+                        predictor.visible_cursor(),
+                        parser.screen(),
+                        &mut out,
+                    );
                 }
             }
             Ok(Ev::Out(bytes)) => {
@@ -340,7 +356,12 @@ pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished>
                 ground.feed(&bytes);
                 predictor.output(parser.screen(), now);
                 if ground.at_ground() {
-                    overlay.draw(&predictor.visible(), parser.screen(), &mut out);
+                    overlay.draw(
+                        &predictor.visible(),
+                        predictor.visible_cursor(),
+                        parser.screen(),
+                        &mut out,
+                    );
                 }
             }
             Ok(Ev::Closed) | Err(RecvTimeoutError::Disconnected) => break,
@@ -364,7 +385,12 @@ pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished>
             Err(RecvTimeoutError::Timeout) => {
                 if predictor.check(parser.screen(), now) && ground.at_ground() {
                     overlay.erase(parser.screen(), &mut out);
-                    overlay.draw(&predictor.visible(), parser.screen(), &mut out);
+                    overlay.draw(
+                        &predictor.visible(),
+                        predictor.visible_cursor(),
+                        parser.screen(),
+                        &mut out,
+                    );
                 }
             }
         }
