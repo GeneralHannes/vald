@@ -105,18 +105,12 @@ fn main() -> ExitCode {
 /// `vald tty`: over UDP if asked (flag, or `transport = "udp"` for the host or globally),
 /// otherwise over ssh.
 fn tty(
-    cfg: &Config,
     link: &Link,
     udp: bool,
     script: Option<&str>,
     predict: pty::predict::Predict,
 ) -> Result<i32> {
-    let transport = cfg
-        .hosts
-        .get(&link.host.name)
-        .and_then(|h| h.transport.as_deref())
-        .or(cfg.transport.as_deref());
-    if udp || transport == Some("udp") {
+    if udp || link.host.transport == config::Transport::Udp {
         udp::client::run(link, script, predict)
     } else {
         Ok(pty::run(link, script, predict)?.code)
@@ -159,10 +153,8 @@ fn real_main() -> Result<i32> {
     Ok(match &cli.cmd {
         None => {
             let link = link(&None)?;
-            let entry = cfg.hosts.get(&link.host.name);
-            let mode = entry.and_then(|h| h.mode).or(cfg.mode).unwrap_or_default();
-            if mode == config::Mode::Tty {
-                tty(&cfg, &link, false, None, predict)?
+            if link.host.mode == config::Mode::Tty {
+                tty(&link, false, None, predict)?
             } else {
                 shell::run(&link, &cfg.tty_commands, predict)?
             }
@@ -170,7 +162,7 @@ fn real_main() -> Result<i32> {
         Some(Cmd::Sh { host }) => shell::run(&link(host)?, &cfg.tty_commands, predict)?,
         Some(Cmd::Tty { host, udp, command }) => {
             let script = (!command.is_empty()).then(|| command.join(" "));
-            tty(&cfg, &link(host)?, *udp, script.as_deref(), predict)?
+            tty(&link(host)?, *udp, script.as_deref(), predict)?
         }
         Some(Cmd::Run { command }) => commands::run(&link(&None)?, command),
         Some(Cmd::Both { command }) => commands::both(&link(&None)?, command),

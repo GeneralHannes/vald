@@ -37,7 +37,7 @@ pub struct Config {
     /// per key in `vald tty` on a fast link, at the cost of that privacy. Unset: ssh's default.
     pub obscure_keystrokes: Option<bool>,
     /// "udp" makes `vald tty` use UDP mode by default (like `--udp`).
-    pub transport: Option<String>,
+    pub transport: Option<Transport>,
     /// What plain `vald` opens: "line" (vald's line mode, the default) or "tty" (your
     /// own shell, e.g. zsh with its prompt and plugins, in a full terminal).
     pub mode: Option<Mode>,
@@ -53,7 +53,18 @@ pub struct HostEntry {
     /// Per-host override of the top-level `mode`.
     pub mode: Option<Mode>,
     /// Per-host override of the top-level `transport`.
-    pub transport: Option<String>,
+    pub transport: Option<Transport>,
+}
+
+/// How `vald tty` reaches the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    /// A terminal over ssh (the default).
+    #[default]
+    Ssh,
+    /// UDP mode, like `--udp`.
+    Udp,
 }
 
 /// What plain `vald` (no subcommand) opens.
@@ -74,6 +85,10 @@ pub struct Host {
     pub name: String,
     /// What to pass to ssh, or "local" to run on this machine (for trying things out).
     pub dest: String,
+    /// What plain `vald` opens for this host, and how `vald tty` gets there: the host's
+    /// own settings, else the top-level ones, else the defaults.
+    pub mode: Mode,
+    pub transport: Transport,
 }
 
 fn default_persist() -> String {
@@ -153,16 +168,22 @@ impl Config {
                 ),
             },
         };
+        let mode = self.mode.unwrap_or_default();
+        let transport = self.transport.unwrap_or_default();
         if let Some(entry) = self.hosts.get(&name) {
             return Ok(Host {
                 name,
                 dest: entry.ssh.clone(),
+                mode: entry.mode.unwrap_or(mode),
+                transport: entry.transport.unwrap_or(transport),
             });
         }
         if name == "local" {
             return Ok(Host {
                 name: "local".into(),
                 dest: "local".into(),
+                mode,
+                transport,
             });
         }
         // Not configured: use it as an ssh destination directly. Label: the bare host name.
@@ -171,6 +192,8 @@ impl Config {
         Ok(Host {
             name: label.to_string(),
             dest: name,
+            mode,
+            transport,
         })
     }
 }
@@ -195,13 +218,7 @@ mod tests {
     #[test]
     fn named_host() {
         let h = cfg().resolve(Some("mac")).unwrap();
-        assert_eq!(
-            h,
-            Host {
-                name: "mac".into(),
-                dest: "me@mac.local".into()
-            }
-        );
+        assert_eq!((h.name.as_str(), h.dest.as_str()), ("mac", "me@mac.local"));
     }
 
     #[test]
@@ -213,11 +230,8 @@ mod tests {
     fn unconfigured_destination() {
         let h = cfg().resolve(Some("root@db1.example.com")).unwrap();
         assert_eq!(
-            h,
-            Host {
-                name: "db1".into(),
-                dest: "root@db1.example.com".into()
-            }
+            (h.name.as_str(), h.dest.as_str()),
+            ("db1", "root@db1.example.com")
         );
     }
 
@@ -238,19 +252,43 @@ mod tests {
     }
 
     #[test]
-    fn mode_per_host_and_global() {
-        let c = Config::parse(
-            "mode = \"tty\"\n[hosts.a]\nssh = \"x\"\nmode = \"line\"\ntransport = \"udp\"",
-        )
-        .unwrap();
-        assert_eq!(c.mode, Some(Mode::Tty));
-        assert_eq!(c.hosts["a"].mode, Some(Mode::Line));
-        assert_eq!(c.hosts["a"].transport.as_deref(), Some("udp"));
-        assert!(Config::parse("mode = \"shell\"").is_err());
+    fn persist_defaults() {
+        assert_eq!(Config::parse("").unwrap().persist, "yes");
     }
 
     #[test]
-    fn persist_defaults() {
-        assert_eq!(Config::parse("").unwrap().persist, "yes");
+    fn mode_and_transport_host_then_global_then_default() {
+        let c = Config::parse(
+            r#"
+            mode = "tty"
+            [hosts.a]
+            ssh = "x"
+            mode = "line"
+            transport = "udp"
+            [hosts.b]
+            ssh = "y"
+            "#,
+        )
+        .unwrap();
+        let a = c.resolve(Some("a")).unwrap();
+        assert_eq!((a.mode, a.transport), (Mode::Line, Transport::Udp));
+        let b = c.resolve(Some("b")).unwrap();
+        assert_eq!((b.mode, b.transport), (Mode::Tty, Transport::Ssh));
+        let d = Config::default().resolve(Some("me@z")).unwrap();
+        assert_eq!((d.mode, d.transport), (Mode::Line, Transport::Ssh));
+    }
+
+    #[test]
+    fn a_destination_never_borrows_a_same_named_hosts_settings() {
+        // `vald -H me@home.local` is labelled "home", but it isn't [hosts.home].
+        let c = Config::parse("[hosts.home]\nssh = \"other@box\"\nmode = \"tty\"").unwrap();
+        let h = c.resolve(Some("me@home.local")).unwrap();
+        assert_eq!((h.name.as_str(), h.mode), ("home", Mode::Line));
+    }
+
+    #[test]
+    fn typos_in_choices_are_errors_not_silently_ignored() {
+        assert!(Config::parse("transport = \"UDP\"").is_err());
+        assert!(Config::parse("mode = \"shell\"").is_err());
     }
 }

@@ -319,6 +319,8 @@ mod tests {
             Host {
                 name: "b".into(),
                 dest: "me@b".into(),
+                mode: Default::default(),
+                transport: Default::default(),
             },
             "4h",
         );
