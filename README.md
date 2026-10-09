@@ -195,9 +195,10 @@ On a real network, emulated by the kernel (`tc netem` in a private network names
 
 | | | 0% loss | 10% loss | 25% loss |
 |---|---|---|---|---|
-| **start** (cold, to a prompt) | ssh | 1321 ms | 1578 ms | 2006 ms |
-| | mosh | 1777 ms | 1782 ms | 2672 ms |
-| | **vald** | **1045 ms** | **1045 ms** | **1778 ms** |
+| **start** (cold, to a prompt) | ssh | 1321 ms | | |
+| | mosh | 1777 ms | | |
+| | **vald** | **1045 ms** | | |
+| | vald --udp | 1150 ms | | |
 | **typing** (key → screen, p50 / max) | ssh | 103 / 120 ms | 232 / 706 ms | 447 / 5000 ms |
 | | mosh | 0.1 / 110 ms | 0.1 / 160 ms | 0.1 / 208 ms |
 | | **vald --udp** | **0.1 / 100 ms** | **0.1 / 101 ms** | **0.1 / 101 ms** |
@@ -206,6 +207,8 @@ On a real network, emulated by the kernel (`tc netem` in a private network names
 | | vald (ssh) | 60 / 71 ms | 110 / 374 ms | 484 / 3226 ms |
 | | **vald --udp** | **61 / 71 ms** | **63 / 94 ms** | **65 / 112 ms** |
 
+Start times on lossy links swing widely from run to run (every tool begins with an ssh
+handshake over TCP), but vald started first in every run.
 "Screen age" is how out of date the screen is while a program prints continuously: the
 remote side prints its clock every 20 ms and the client measures the newest one visible.
 mosh paces its screen updates to the link; vald's UDP mode sends a diff as soon as
