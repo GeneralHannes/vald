@@ -42,7 +42,12 @@ enum Cmd {
     /// Shell on the host with instant local typing (the default)
     Sh { host: Option<String> },
     /// Full terminal on the host (like ssh -t) with instant typing in every program
-    Tty { host: Option<String> },
+    Tty {
+        host: Option<String>,
+        /// Run this instead of your login shell: `vald tty -- htop`
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     /// Run a command on the host
     Run {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -101,7 +106,10 @@ fn real_main() -> Result<i32> {
     Ok(match &cli.cmd {
         None => shell::run(&link(&None)?, &cfg.tty_commands, predict)?,
         Some(Cmd::Sh { host }) => shell::run(&link(host)?, &cfg.tty_commands, predict)?,
-        Some(Cmd::Tty { host }) => pty::run(&link(host)?, None, predict)?.code,
+        Some(Cmd::Tty { host, command }) => {
+            let script = (!command.is_empty()).then(|| command.join(" "));
+            pty::run(&link(host)?, script.as_deref(), predict)?.code
+        }
         Some(Cmd::Run { command }) => commands::run(&link(&None)?, command),
         Some(Cmd::Both { command }) => commands::both(&link(&None)?, command),
         Some(Cmd::Up { host }) => commands::up(&link(host)?),

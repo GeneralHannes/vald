@@ -168,6 +168,7 @@ impl Predictor {
     pub fn check(&mut self, screen: &vt100::Screen, now: Instant) -> bool {
         let (cur_row, cur_col) = screen.cursor_position();
         let timeout = self.timeout();
+        let trusted_timeout = (timeout * 4).max(Duration::from_millis(1500));
         let mut confirmed = Vec::new();
         let mut neutral = Vec::new();
         let mut failed = BTreeSet::new();
@@ -179,7 +180,16 @@ impl Predictor {
             let mut chars = cell.chars();
             let matches = chars.next() == Some(g.ch) && chars.next().is_none();
             let passed = cur_row == g.row && cur_col > g.col;
-            let late = now.duration_since(g.at) > timeout;
+            // A guess already on screen (trusted epoch) is only given up on for being late
+            // after much longer: on a lossy link the echo can simply be held up by a resend,
+            // and lateness alone isn't evidence the guess was wrong. Contradictions still
+            // end it at once. Hidden guesses use the short timeout.
+            let limit = if self.trusted.contains(&g.epoch) {
+                trusted_timeout
+            } else {
+                timeout
+            };
+            let late = now.duration_since(g.at) > limit;
             if g.already {
                 // This cell proves nothing either way: drop the guess once it's moot.
                 if passed || late || !matches {
@@ -325,6 +335,25 @@ mod tests {
         pr.output(p.screen(), t + ms(160));
         pr.typed(b"lo", p.screen(), t + ms(170));
         assert!(pr.visible().is_empty());
+    }
+
+    #[test]
+    fn a_late_echo_does_not_hide_trusted_typing() {
+        // Lossy link: one echo is held up by a resend for far longer than usual.
+        let t = Instant::now();
+        let mut p = screen(b"$ ");
+        let mut pr = Predictor::new(Predict::Always);
+        pr.typed(b"a", p.screen(), t);
+        p.process(b"a");
+        pr.output(p.screen(), t + ms(100)); // srtt 100 ms, epoch trusted
+        pr.typed(b"b", p.screen(), t + ms(110));
+        pr.check(p.screen(), t + ms(600)); // 490 ms and still no echo
+        pr.typed(b"c", p.screen(), t + ms(610));
+        let shown: String = pr.visible().iter().map(|v| v.2).collect();
+        assert_eq!(shown, "bc");
+        p.process(b"bc");
+        pr.output(p.screen(), t + ms(700));
+        assert!(pr.visible().is_empty()); // confirmed, nothing left to draw
     }
 
     #[test]
