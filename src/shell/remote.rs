@@ -7,11 +7,40 @@
 
 pub const MARK: u8 = 0x1e;
 
-/// Sent once to the remote bash before anything else.
+/// What the host runs: plain bash, reading everything else from us. `exec bash ...` reads
+/// the same in sh, bash, zsh and fish, so it works whatever your login shell is, with no
+/// extra shell in between.
+pub const BOOT: &str = "exec bash --noprofile --norc";
+
+/// Where the host keeps a copy of your login environment, in bash syntax.
+const ENV_CACHE: &str = r#""${XDG_CACHE_HOME:-$HOME/.cache}/vald/login-env""#;
+
+/// The first thing sent to that bash.
+///
+/// Your login shell's startup files (.zprofile, .bash_profile...) set PATH and the rest,
+/// but running them costs real time on every connect. So their result is saved on the
+/// host (with the right `ls` colour flag, worked out once) and bash loads that copy
+/// straight away. Once the session is ready, a fresh copy is made in the background if
+/// this one is over 10 minutes old (always, on bash < 5). Only the very first connect
+/// waits for the login shell. The copy is private to you (mode 600), since a
+/// profile may export tokens.
 pub const SETUP: &str = r#"exec 2>&1
+__c=__CACHE__
+__vald_save() {
+  umask 077
+  mkdir -p "${__c%/*}"
+  find "${__c%/*}" -name 'login-env.*' -mmin +1 -delete 2>/dev/null
+  {
+    "$SHELL" -lc 'exec bash --noprofile --norc -c "export -p"' </dev/null 2>/dev/null |
+      grep -Ev '^declare -x (SSH_[A-Z_]*|PWD|OLDPWD|SHLVL|_|TERM|COLUMNS|LINES|XDG_SESSION_[A-Z_]*)(=|$)'
+    if ls --color=always / >/dev/null 2>&1; then echo "alias ls='ls -C --color=always'"; else echo "alias ls='ls -C -G'"; fi
+    echo "__vald_saved=$(date +%s)"
+  } >"$__c.$$" && mv "$__c.$$" "$__c"
+}
+[ -s "$__c" ] || (__vald_save) </dev/null >/dev/null 2>&1
+. "$__c" 2>/dev/null
 shopt -s expand_aliases
 export TERM=xterm-256color CLICOLOR=1 CLICOLOR_FORCE=1 PAGER=cat GIT_PAGER=cat
-if ls --color=always / >/dev/null 2>&1; then alias ls='ls -C --color=always'; else alias ls='ls -C -G'; fi
 alias grep='grep --color=always'
 __vald_complete() {
   local w=$1 home=0 c
@@ -28,10 +57,17 @@ __vald_complete() {
 cd ~
 printf '\036INIT %s %s\036\n' "$$" "$HOME"
 printf '\036%d %s\036\n' 0 "$PWD"
+if [ -z "$EPOCHSECONDS" ] || [ $((EPOCHSECONDS - ${__vald_saved:-0})) -gt 600 ]; then (__vald_save &) >/dev/null 2>&1 </dev/null; fi
 "#;
 
-/// The login shell sets up PATH and friends; then bash takes over, reading our lines.
-pub const BOOT: &str = r#"exec "$SHELL" -lc 'exec bash --noprofile --norc'"#;
+pub fn setup() -> String {
+    SETUP.replace("__CACHE__", ENV_CACHE)
+}
+
+/// Shell code that loads the saved login environment, if there is one.
+pub fn load_env() -> String {
+    format!("[ -r {ENV_CACHE} ] && . {ENV_CACHE} 2>/dev/null")
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Msg {

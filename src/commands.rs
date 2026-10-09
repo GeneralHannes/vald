@@ -36,7 +36,7 @@ pub fn control(link: &Link, op: &str) -> i32 {
 }
 
 pub fn run(link: &Link, words: &[String]) -> i32 {
-    code(link.script(&[], &words.join(" ")).status())
+    link.run_inherit(&words.join(" "))
 }
 
 fn local_name() -> String {

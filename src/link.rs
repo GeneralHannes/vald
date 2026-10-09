@@ -4,9 +4,14 @@
 //! known_hosts all just work. Connection sharing (ControlMaster) means only the first
 //! command pays for the handshake; the rest reuse one open connection.
 
-use std::process::Command;
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 
-use crate::config::Host;
+use crate::config::{Host, home};
+use crate::mux;
 
 pub struct Link {
     pub host: Host,
@@ -60,9 +65,15 @@ impl Link {
             "ControlMaster=auto".into(),
             // %C is a hash of user, host and port: short (macOS caps socket paths at 104 bytes).
             "-o".into(),
-            "ControlPath=~/.ssh/vald-%C".into(),
+            format!("ControlPath={}", self.control_path().display()),
             "-o".into(),
             format!("ControlPersist={}", self.persist),
+            // A shared connection that silently died (Wi-Fi change, laptop sleep) must not
+            // leave new sessions hanging: notice within ~30 s and let the next one reconnect.
+            "-o".into(),
+            "ServerAliveInterval=10".into(),
+            "-o".into(),
+            "ServerAliveCountMax=3".into(),
         ];
         // On every call, not just tty ones: with a shared connection it's the process that
         // opened the connection that sends the keystrokes, so it must carry the setting too.
@@ -93,6 +104,72 @@ impl Link {
         }
     }
 
+    /// Where the shared connection's socket lives: ~/.ssh/vald-<hash of the destination>.
+    /// vald picks the name itself (rather than ssh's %C) so it can find the socket without
+    /// asking ssh, which is what lets it skip starting ssh at all (see `mux`). Short, too:
+    /// macOS caps socket paths at 104 bytes.
+    pub fn control_path(&self) -> PathBuf {
+        // FNV-1a: tiny, stable across versions and platforms.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in self.host.dest.bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        let dir = home().join(".ssh");
+        if !dir.exists() {
+            let _ = std::fs::create_dir_all(&dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        dir.join(format!("vald-{h:016x}"))
+    }
+
+    /// Run `script` on the host with this process's own stdin/stdout/stderr, and return
+    /// its exit code. Uses the shared connection directly when it's up.
+    pub fn run_inherit(&self, script: &str) -> i32 {
+        if !self.is_local()
+            && let Ok(mut s) = mux::Session::open(&self.control_path(), script, false, [0, 1, 2])
+        {
+            return s.wait().unwrap_or(255);
+        }
+        self.script(&[], script)
+            .status()
+            .map(|s| s.code().unwrap_or(1))
+            .unwrap_or(127)
+    }
+
+    /// Start `script` on the host with pipes for its input and output (stderr is ours).
+    pub fn open_pipes(&self, script: &str) -> io::Result<Remote> {
+        if !self.is_local() {
+            let (in_r, in_w) = io::pipe()?;
+            let (out_r, out_w) = io::pipe()?;
+            let fds = [in_r.as_raw_fd(), out_w.as_raw_fd(), 2];
+            if let Ok(session) = mux::Session::open(&self.control_path(), script, false, fds) {
+                // The shared connection holds its own copies of the far ends now.
+                drop((in_r, out_w));
+                return Ok(Remote {
+                    to: File::from(std::os::fd::OwnedFd::from(in_w)),
+                    from: File::from(std::os::fd::OwnedFd::from(out_r)),
+                    handle: Handle::Mux(session),
+                });
+            }
+        }
+        let mut child = self
+            .script(&["-T"], script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let to = File::from(std::os::fd::OwnedFd::from(child.stdin.take().unwrap()));
+        let from = File::from(std::os::fd::OwnedFd::from(child.stdout.take().unwrap()));
+        Ok(Remote {
+            to,
+            from,
+            handle: Handle::Child(child),
+        })
+    }
+
     /// Talk to the shared connection itself: "check" or "exit".
     pub fn control(&self, op: &str) -> Command {
         let mut cmd = Command::new("ssh");
@@ -100,6 +177,32 @@ impl Link {
             .args(["-O", op])
             .arg(&self.host.dest);
         cmd
+    }
+}
+
+/// A remote command started by `open_pipes`.
+pub struct Remote {
+    pub to: File,
+    pub from: File,
+    pub handle: Handle,
+}
+
+pub enum Handle {
+    Child(Child),
+    Mux(mux::Session),
+}
+
+impl Handle {
+    /// End the remote command (if it's still going).
+    pub fn end(self) {
+        match self {
+            Handle::Child(mut c) => {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            // Closing the control socket makes the shared connection close the session.
+            Handle::Mux(s) => drop(s),
+        }
     }
 }
 

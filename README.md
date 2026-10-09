@@ -90,7 +90,8 @@ terminal bytes; slower links are simulated with `VALD_LAG_MS`.
 | key press to screen, loopback | 10 ms¹ | **0.07 ms** (line mode and tty) |
 | key press to screen, 100 / 300 ms round trip | 100 / 300 ms | **0.07 ms**² |
 | Enter to output (`echo`) | 8–11 ms | **0.6 ms** |
-| type a command at launch → its output | 464 ms³ | **140 ms** |
+| type a command at launch → its output | 464 ms³ | **6 ms** (connection open)⁴, 122 ms (cold) |
+| `vald run true` | 120 ms | **2.6 ms** (connection open) |
 | prompt on screen after launch | 120+ ms | **3 ms** |
 | `seq 1 500000` (3.4 MB of output) | 0.86 s | **0.45 s** |
 | idle CPU wake-ups | – | **0** |
@@ -99,8 +100,10 @@ terminal bytes; slower links are simulated with `VALD_LAG_MS`.
 protection on and hides the delay with prediction instead (`obscure_keystrokes = false`
 turns it off, if you prefer).
 ² After the first key of each burst, which waits for one round trip to confirm.
-³ ssh starts your full interactive shell (`.zshrc` and all); vald loads your login
-environment and hands off to a lean bash.
+³ ssh starts your full interactive shell (`.zshrc` and all); vald starts a lean bash with
+a saved copy of your login environment.
+⁴ While the shared connection is open, vald talks to its socket directly instead of
+starting `ssh`. Cold, the time is the ssh handshake itself, same as plain ssh.
 
 ## Configure
 

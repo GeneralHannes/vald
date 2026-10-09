@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["ssh", "shell", "terminal", "latency", "cli"]
 categories = ["command-line-utilities"]
-rust-version = "1.85"
+rust-version = "1.87"
 exclude = ["docs/demo", "packaging"]
 
 [dependencies]

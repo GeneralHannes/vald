@@ -67,7 +67,7 @@ impl Editor {
         let pw = visible_width(prompt);
         let total = pw + width(&self.buf);
         let at = pw + width(&self.buf[..self.cur]);
-        if total > 0 && total % cols == 0 {
+        if total > 0 && total.is_multiple_of(cols) {
             // Exactly filled the row: the terminal hasn't wrapped yet. Make it.
             s += "\r\n";
         }
@@ -89,7 +89,7 @@ impl Editor {
         self.buf.insert(self.cur, c);
         self.cur += 1;
         let total = prompt_width + width(&self.buf);
-        if self.cur == self.buf.len() && total % cols.max(1) != 0 {
+        if self.cur == self.buf.len() && !total.is_multiple_of(cols.max(1)) {
             self.cursor_row = total / cols.max(1);
             return Some(c.to_string());
         }
@@ -100,7 +100,7 @@ impl Editor {
     pub fn finish(&mut self, prompt_width: usize, cols: usize) -> String {
         let cols = cols.max(1);
         let total = prompt_width + width(&self.buf);
-        let end_row = if total > 0 && total % cols == 0 {
+        let end_row = if total > 0 && total.is_multiple_of(cols) {
             total / cols - 1
         } else {
             total / cols

@@ -21,7 +21,7 @@ mod keys;
 mod remote;
 
 use std::io::{self, IsTerminal, Read, Write};
-use std::process::{ChildStdin, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
@@ -33,7 +33,7 @@ use crate::term::{self, Delayed, Keyboard, RawMode, cols, put};
 use editor::{Editor, visible_width};
 use history::History;
 use keys::Key;
-use remote::{BOOT, Msg, SETUP, Splitter};
+use remote::{BOOT, Msg, Splitter, load_env, setup};
 
 /// Programs that take over the screen or read single keys.
 const NEEDS_TTY: &[&str] = &[
@@ -176,7 +176,7 @@ fn common_prefix(items: &[String]) -> String {
 
 /// The remote bash's input; with VALD_LAG_MS set, writes arrive late on purpose.
 enum ToBash {
-    Now(ChildStdin),
+    Now(std::fs::File),
     Late(Delayed<Vec<u8>>),
 }
 
@@ -368,8 +368,9 @@ impl Session<'_> {
 
     /// Run one command in a real terminal (with predictive echo), then come back.
     fn run_tty(&mut self, line: String) {
-        let inner = format!("cd {} 2>/dev/null; {line}", sq(&self.dir));
-        let script = format!("exec \"$SHELL\" -lc {}", sq(&inner));
+        // Same saved login environment as the line-mode bash: no login-shell startup cost.
+        let inner = format!("{}; cd {} 2>/dev/null; {line}", load_env(), sq(&self.dir));
+        let script = format!("exec bash --noprofile --norc -c {}", sq(&inner));
         // The full-terminal runner owns the keyboard and terminal mode until it's done.
         self.keyboard.pause();
         self.raw = None;
@@ -576,17 +577,14 @@ pub fn run(link: &Link, tty_extra: &[String], predict: Predict) -> Result<i32> {
         bail!("`vald sh` needs a terminal; use `vald run` in scripts");
     }
 
-    // One bash on the host, reading our lines. -T: no remote terminal needed.
-    let mut child = link
-        .script(&["-T"], BOOT)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("starting ssh")?;
-    let mut stdin = child.stdin.take().unwrap();
-    let from_bash = child.stdout.take().unwrap();
+    // One bash on the host, reading our lines (no remote terminal needed). Through the
+    // shared connection's socket when it's up; otherwise ssh, which also opens it.
+    let remote = link.open_pipes(BOOT).context("starting ssh")?;
+    let mut stdin = remote.to;
+    let from_bash = remote.from;
+    let handle = remote.handle;
     let cols_now = cols();
-    stdin.write_all(format!("export COLUMNS={cols_now}\n{SETUP}").as_bytes())?;
+    stdin.write_all(format!("export COLUMNS={cols_now}\n{}", setup()).as_bytes())?;
     let lag = term::lag();
     let to_bash = match lag {
         Some(d) => ToBash::Late(Delayed::new(d, move |b: Vec<u8>| {
@@ -664,8 +662,7 @@ pub fn run(link: &Link, tty_extra: &[String], predict: Predict) -> Result<i32> {
     }
 
     drop(s); // restores the terminal, closes bash's input so it exits
-    let _ = child.kill();
-    let _ = child.wait();
+    handle.end();
     Ok(0)
 }
 

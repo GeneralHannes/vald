@@ -3,6 +3,7 @@
 mod commands;
 mod config;
 mod link;
+mod mux;
 mod pty;
 mod shell;
 mod term;
