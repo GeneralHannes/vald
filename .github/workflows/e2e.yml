@@ -1,0 +1,31 @@
+name: e2e
+
+# The end-to-end suite: a throwaway sshd on 127.0.0.1, real ssh, real terminals.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: sshd and an editor (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openssh-server neovim
+          sudo mkdir -p /run/sshd
+      - run: cargo build --release --locked
+      - name: python + pyte
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q pyte
+      - name: end-to-end tests
+        run: .venv/bin/python tests/e2e/run.py
