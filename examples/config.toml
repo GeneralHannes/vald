@@ -1,0 +1,16 @@
+# Copy to ~/.config/vald/config.toml
+
+# Used when you don't name a host (`vald`, `vald run …`).
+default = "linux"
+
+[hosts.linux]
+ssh = "me@linux-box.local"     # anything you'd pass to ssh, including ~/.ssh/config aliases
+
+[hosts.mac]
+ssh = "me@macbook.local"
+
+# Keep the shared connection open this long when idle (ssh ControlPersist).
+# persist = "4h"
+
+# Extra programs that need a real terminal; they bypass local echo.
+# tty_commands = ["k9s", "mc"]
