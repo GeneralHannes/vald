@@ -38,6 +38,9 @@ pub struct Config {
     pub obscure_keystrokes: Option<bool>,
     /// "udp" makes `vald tty` use UDP mode by default (like `--udp`).
     pub transport: Option<String>,
+    /// What plain `vald` opens: "line" (vald's line mode, the default) or "tty" (your
+    /// own shell, e.g. zsh with its prompt and plugins, in a full terminal).
+    pub mode: Option<Mode>,
     /// How long the shared connection stays open when idle (ssh ControlPersist).
     #[serde(default = "default_persist")]
     pub persist: String,
@@ -47,6 +50,21 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct HostEntry {
     pub ssh: String,
+    /// Per-host override of the top-level `mode`.
+    pub mode: Option<Mode>,
+    /// Per-host override of the top-level `transport`.
+    pub transport: Option<String>,
+}
+
+/// What plain `vald` (no subcommand) opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// vald's line-mode shell (`vald sh`).
+    #[default]
+    Line,
+    /// Your own login shell in a full terminal (`vald tty`).
+    Tty,
 }
 
 /// A host ready to connect to.
@@ -217,6 +235,18 @@ mod tests {
     #[test]
     fn unknown_keys_are_rejected() {
         assert!(Config::parse("defualt = \"x\"").is_err());
+    }
+
+    #[test]
+    fn mode_per_host_and_global() {
+        let c = Config::parse(
+            "mode = \"tty\"\n[hosts.a]\nssh = \"x\"\nmode = \"line\"\ntransport = \"udp\"",
+        )
+        .unwrap();
+        assert_eq!(c.mode, Some(Mode::Tty));
+        assert_eq!(c.hosts["a"].mode, Some(Mode::Line));
+        assert_eq!(c.hosts["a"].transport.as_deref(), Some("udp"));
+        assert!(Config::parse("mode = \"shell\"").is_err());
     }
 
     #[test]

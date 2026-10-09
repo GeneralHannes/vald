@@ -56,6 +56,8 @@ Config: `~/.config/vald/config.toml` ([example](examples/config.toml)):
 default = "linux"
 [hosts.linux]
 ssh = "me@linux-box.local"
+mode = "tty"          # plain `vald` opens your own shell (your zsh, prompt and all)
+transport = "udp"     # ...over UDP: survives roaming, best on bad networks
 ```
 
 ## Numbers

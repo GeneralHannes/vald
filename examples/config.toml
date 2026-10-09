@@ -8,6 +8,11 @@ ssh = "me@linux-box.local"     # anything you'd pass to ssh, including ~/.ssh/co
 
 [hosts.mac]
 ssh = "me@macbook.local"
+# mode = "tty"        # plain `vald` opens your own shell (zsh, prompt and all) here
+# transport = "udp"   # ...over UDP: roams, best on bad networks
+
+# What plain `vald` opens: "line" (vald's line mode, default) or "tty" (your own shell).
+# mode = "line"
 
 # How long the shared connection stays open when idle (ssh ControlPersist). "yes", the
 # default, keeps it until it drops (reboot, network change), so every session after the

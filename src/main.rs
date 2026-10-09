@@ -102,6 +102,27 @@ fn main() -> ExitCode {
     }
 }
 
+/// `vald tty`: over UDP if asked (flag, or `transport = "udp"` for the host or globally),
+/// otherwise over ssh.
+fn tty(
+    cfg: &Config,
+    link: &Link,
+    udp: bool,
+    script: Option<&str>,
+    predict: pty::predict::Predict,
+) -> Result<i32> {
+    let transport = cfg
+        .hosts
+        .get(&link.host.name)
+        .and_then(|h| h.transport.as_deref())
+        .or(cfg.transport.as_deref());
+    if udp || transport == Some("udp") {
+        udp::client::run(link, script, predict)
+    } else {
+        Ok(pty::run(link, script, predict)?.code)
+    }
+}
+
 fn real_main() -> Result<i32> {
     let cli = Cli::parse();
     if let Some(Cmd::Server {
@@ -136,15 +157,20 @@ fn real_main() -> Result<i32> {
     let predict = cli.predict.or(cfg.predict).unwrap_or_default();
 
     Ok(match &cli.cmd {
-        None => shell::run(&link(&None)?, &cfg.tty_commands, predict)?,
+        None => {
+            let link = link(&None)?;
+            let entry = cfg.hosts.get(&link.host.name);
+            let mode = entry.and_then(|h| h.mode).or(cfg.mode).unwrap_or_default();
+            if mode == config::Mode::Tty {
+                tty(&cfg, &link, false, None, predict)?
+            } else {
+                shell::run(&link, &cfg.tty_commands, predict)?
+            }
+        }
         Some(Cmd::Sh { host }) => shell::run(&link(host)?, &cfg.tty_commands, predict)?,
         Some(Cmd::Tty { host, udp, command }) => {
             let script = (!command.is_empty()).then(|| command.join(" "));
-            if *udp || cfg.transport.as_deref() == Some("udp") {
-                udp::client::run(&link(host)?, script.as_deref(), predict)?
-            } else {
-                pty::run(&link(host)?, script.as_deref(), predict)?.code
-            }
+            tty(&cfg, &link(host)?, *udp, script.as_deref(), predict)?
         }
         Some(Cmd::Run { command }) => commands::run(&link(&None)?, command),
         Some(Cmd::Both { command }) => commands::both(&link(&None)?, command),
