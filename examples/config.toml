@@ -9,8 +9,10 @@ ssh = "me@linux-box.local"     # anything you'd pass to ssh, including ~/.ssh/co
 [hosts.mac]
 ssh = "me@macbook.local"
 
-# Keep the shared connection open this long when idle (ssh ControlPersist).
-# persist = "4h"
+# How long the shared connection stays open when idle (ssh ControlPersist). "yes", the
+# default, keeps it until it drops (reboot, network change), so every session after the
+# first starts in a few ms instead of a full ssh handshake. Or a time, like "4h".
+# persist = "yes"
 
 # Instant echo in full-screen programs: "adaptive" (default), "always" or "never".
 # predict = "adaptive"

@@ -4,6 +4,7 @@ mod commands;
 mod config;
 mod link;
 mod mux;
+mod net;
 mod pty;
 mod shell;
 mod term;
@@ -64,6 +65,9 @@ enum Cmd {
     Hosts,
     /// Show where the config file lives, with an example
     Config,
+    /// (internal) ssh's ProxyCommand: open the TCP connection with TCP_NODELAY
+    #[command(name = "__connect", hide = true)]
+    Connect { host: String, port: u16 },
 }
 
 fn main() -> ExitCode {
@@ -78,6 +82,12 @@ fn main() -> ExitCode {
 
 fn real_main() -> Result<i32> {
     let cli = Cli::parse();
+    if let Some(Cmd::Connect { host, port }) = &cli.cmd {
+        // Runs inside ssh, before anything else: no config needed.
+        net::connect_and_pass(host, *port, std::time::Duration::from_secs(15))
+            .map_err(|e| anyhow::anyhow!("connect to {host} port {port}: {e}"))?;
+        return Ok(0);
+    }
     let cfg = Config::load()?;
     let link =
         |positional: &Option<String>| -> Result<Link> {
@@ -112,6 +122,7 @@ fn real_main() -> Result<i32> {
             }
             0
         }
+        Some(Cmd::Connect { .. }) => unreachable!(),
         Some(Cmd::Config) => {
             println!("{}\n\n{}", config::config_path().display(), config::EXAMPLE);
             0

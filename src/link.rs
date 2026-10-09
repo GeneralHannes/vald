@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
-use crate::config::{Host, home};
+use crate::config::{Host, home, state_dir};
 use crate::mux;
 
 pub struct Link {
@@ -87,8 +87,76 @@ impl Link {
     /// before the destination, which is why they're passed in here.
     pub fn ssh(&self, opts: &[&str]) -> Command {
         let mut cmd = Command::new("ssh");
-        cmd.args(self.mux_args()).args(opts).arg(&self.host.dest);
+        cmd.args(self.mux_args())
+            .args(self.fast_connect_args())
+            .args(opts)
+            .arg(&self.host.dest);
         cmd
+    }
+
+    /// Have vald open the TCP connection for ssh, with TCP_NODELAY (see `net`). Not when
+    /// your ssh config already routes this host through a ProxyCommand or ProxyJump:
+    /// that always wins. Only consulted when ssh actually has to connect, and only once.
+    fn fast_connect_args(&self) -> Vec<String> {
+        // Shared connection up: ssh won't connect at all, so don't spend time checking.
+        if !self.is_local() && std::os::unix::net::UnixStream::connect(self.control_path()).is_ok()
+        {
+            return Vec::new();
+        }
+        if std::env::var_os("VALD_PLAIN_CONNECT").is_some() || !self.connects_directly() {
+            return Vec::new();
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return Vec::new();
+        };
+        vec![
+            "-o".into(),
+            format!(
+                "ProxyCommand={} __connect %h %p",
+                sq(&exe.to_string_lossy())
+            ),
+            "-o".into(),
+            "ProxyUseFdpass=yes".into(),
+        ]
+    }
+
+    /// Does ssh reach this host directly (no ProxyCommand / ProxyJump in your config)?
+    ///
+    /// Asking ssh (`ssh -G`) costs ~5 ms, so the answer is kept in
+    /// ~/.local/state/vald/connect/ and reused until an ssh config file changes, or for
+    /// a day at most.
+    fn connects_directly(&self) -> bool {
+        let file = state_dir()
+            .join("connect")
+            .join(format!("{:016x}", self.dest_hash()));
+        let stamp = ssh_config_stamp();
+        let day = std::time::Duration::from_secs(24 * 3600);
+        let recent = std::fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < day));
+        if recent
+            && let Ok(saved) = std::fs::read_to_string(&file)
+            && let Some((saved_stamp, answer)) = saved.split_once('\n')
+            && saved_stamp == stamp
+        {
+            return answer.trim() == "direct";
+        }
+        let resolved = Command::new("ssh")
+            .args(["-G", &self.host.dest])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        let Ok(out) = resolved else { return false };
+        let proxied = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.starts_with("proxycommand ") || l.starts_with("proxyjump "));
+        let direct = out.status.success() && !proxied;
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let answer = if direct { "direct" } else { "proxied" };
+        let _ = std::fs::write(&file, format!("{stamp}\n{answer}\n"));
+        direct
     }
 
     /// Run a shell script on the host.
@@ -104,16 +172,21 @@ impl Link {
         }
     }
 
+    /// FNV-1a of the destination: tiny, stable across versions and platforms.
+    fn dest_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in self.host.dest.bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
     /// Where the shared connection's socket lives: ~/.ssh/vald-<hash of the destination>.
     /// vald picks the name itself (rather than ssh's %C) so it can find the socket without
     /// asking ssh, which is what lets it skip starting ssh at all (see `mux`). Short, too:
     /// macOS caps socket paths at 104 bytes.
     pub fn control_path(&self) -> PathBuf {
-        // FNV-1a: tiny, stable across versions and platforms.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in self.host.dest.bytes() {
-            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
-        }
+        let h = self.dest_hash();
         let dir = home().join(".ssh");
         if !dir.exists() {
             let _ = std::fs::create_dir_all(&dir);
@@ -178,6 +251,29 @@ impl Link {
             .arg(&self.host.dest);
         cmd
     }
+}
+
+/// Changes whenever an ssh config file (or a config.d folder) changes.
+fn ssh_config_stamp() -> String {
+    let h = home();
+    [
+        // Not ~/.ssh itself: vald's own sockets come and go there.
+        h.join(".ssh/config"),
+        h.join(".ssh/config.d"),
+        PathBuf::from("/etc/ssh/ssh_config"),
+        PathBuf::from("/etc/ssh/ssh_config.d"),
+    ]
+    .iter()
+    .map(|p| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().to_string())
+            .unwrap_or_else(|| "-".into())
+    })
+    .collect::<Vec<_>>()
+    .join(",")
 }
 
 /// A remote command started by `open_pipes`.

@@ -65,9 +65,9 @@ fn u32_at(b: &[u8], i: usize) -> io::Result<u32> {
         .ok_or_else(|| bad("short mux packet"))
 }
 
-/// Pass one file descriptor over the socket (SCM_RIGHTS), with the single zero byte of
-/// payload that OpenSSH's mm_send_fd uses.
-fn send_fd(sock: &UnixStream, fd: RawFd) -> io::Result<()> {
+/// Pass one file descriptor over a Unix socket (SCM_RIGHTS), with the single zero byte
+/// of payload that OpenSSH's mm_send_fd uses.
+pub fn send_fd(sock: RawFd, fd: RawFd) -> io::Result<()> {
     unsafe {
         let mut byte = 0u8;
         let mut iov = libc::iovec {
@@ -87,7 +87,7 @@ fn send_fd(sock: &UnixStream, fd: RawFd) -> io::Result<()> {
         (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
         std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), fd);
         loop {
-            let n = libc::sendmsg(sock.as_raw_fd(), &msg, 0);
+            let n = libc::sendmsg(sock, &msg, 0);
             if n == 1 {
                 return Ok(());
             }
@@ -135,7 +135,7 @@ impl Session {
         put_str(&mut req, command.as_bytes());
         send_packet(&mut sock, &req)?;
         for fd in fds {
-            send_fd(&sock, fd)?;
+            send_fd(sock.as_raw_fd(), fd)?;
         }
 
         let reply = read_packet(&mut sock)?;

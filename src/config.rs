@@ -57,7 +57,7 @@ pub struct Host {
 }
 
 fn default_persist() -> String {
-    "4h".into()
+    "yes".into()
 }
 
 pub fn home() -> PathBuf {
@@ -99,7 +99,7 @@ ssh = "me@macbook.local"
 # optional:
 # predict = "adaptive"           # instant echo in vim etc: adaptive | always | never
 # obscure_keystrokes = false     # ~10 ms faster keys in `vald tty`, but typing rhythm is visible on the wire
-# persist = "4h"                 # keep the shared connection this long when idle
+# persist = "yes"                # how long the shared connection stays open when idle: "yes" (until it drops), or e.g. "4h"
 # tty_commands = ["k9s", "mc"]   # more programs that need a real terminal
 "#;
 
@@ -219,6 +219,6 @@ mod tests {
 
     #[test]
     fn persist_defaults() {
-        assert_eq!(Config::parse("").unwrap().persist, "4h");
+        assert_eq!(Config::parse("").unwrap().persist, "yes");
     }
 }

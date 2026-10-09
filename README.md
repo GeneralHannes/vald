@@ -90,8 +90,8 @@ terminal bytes; slower links are simulated with `VALD_LAG_MS`.
 | key press to screen, loopback | 10 ms¹ | **0.07 ms** (line mode and tty) |
 | key press to screen, 100 / 300 ms round trip | 100 / 300 ms | **0.07 ms**² |
 | Enter to output (`echo`) | 8–11 ms | **0.6 ms** |
-| type a command at launch → its output | 464 ms³ | **6 ms** (connection open)⁴, 122 ms (cold) |
-| `vald run true` | 120 ms | **2.6 ms** (connection open) |
+| type a command at launch → its output | 464 ms³ | **6 ms** (connection open)⁴, **42 ms** (cold)⁵ |
+| `vald run true` | 120 ms | **2.6 ms** (connection open), **39 ms** (cold)⁵ |
 | prompt on screen after launch | 120+ ms | **3 ms** |
 | `seq 1 500000` (3.4 MB of output) | 0.86 s | **0.45 s** |
 | idle CPU wake-ups | – | **0** |
@@ -103,7 +103,12 @@ turns it off, if you prefer).
 ³ ssh starts your full interactive shell (`.zshrc` and all); vald starts a lean bash with
 a saved copy of your login environment.
 ⁴ While the shared connection is open, vald talks to its socket directly instead of
-starting `ssh`. Cold, the time is the ssh handshake itself, same as plain ssh.
+starting `ssh`. By default it stays open until it drops (`persist` in the config), so
+only the first session after a reboot or network change pays for a new connection.
+⁵ ssh leaves Nagle's algorithm on during its handshake, which on Linux stalls against
+delayed ACKs in 40 ms steps. vald opens the TCP connection itself with `TCP_NODELAY` and
+hands it to ssh (`ProxyUseFdpass`); host keys, auth and everything else stay ssh's job.
+Hosts with their own `ProxyCommand` or `ProxyJump` are left alone.
 
 ## Configure
 
