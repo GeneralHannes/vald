@@ -22,5 +22,8 @@ ssh = "me@macbook.local"
 # but that rhythm becomes visible. Leave unset to keep ssh's default.
 # obscure_keystrokes = false
 
+# "udp": `vald tty` uses UDP mode by default, like --udp (needs vald on the host).
+# transport = "udp"
+
 # Extra programs that need a real terminal; they bypass local echo.
 # tty_commands = ["k9s", "mc"]

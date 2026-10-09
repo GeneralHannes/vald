@@ -13,7 +13,7 @@
 //! on top; just before the next real output is passed through, the cells they covered
 //! are put back exactly as the real screen has them.
 
-mod ground;
+pub(crate) mod ground;
 pub mod predict;
 
 use std::fs::File;
@@ -56,12 +56,12 @@ extern "C" fn on_winch(_: libc::c_int) {
 }
 
 /// Turns window-size changes into `Ev::Resize`. Dropping it stops listening.
-struct Winch {
+pub(crate) struct Winch {
     write: libc::c_int,
 }
 
 impl Winch {
-    fn listen(tx: mpsc::Sender<Ev>) -> Winch {
+    pub(crate) fn listen(on_resize: impl Fn() -> bool + Send + 'static) -> Winch {
         let mut fds = [0; 2];
         unsafe { libc::pipe(fds.as_mut_ptr()) };
         let (read, write) = (fds[0], fds[1]);
@@ -71,7 +71,7 @@ impl Winch {
         thread::spawn(move || {
             let mut b = [0u8; 64];
             while unsafe { libc::read(read, b.as_mut_ptr().cast(), b.len()) } > 0 {
-                if tx.send(Ev::Resize).is_err() {
+                if !on_resize() {
                     break;
                 }
             }
@@ -89,7 +89,7 @@ impl Drop for Winch {
     }
 }
 
-fn winsize(cols: u16, rows: u16) -> libc::winsize {
+pub(crate) fn winsize(cols: u16, rows: u16) -> libc::winsize {
     libc::winsize {
         ws_row: rows,
         ws_col: cols,
@@ -100,7 +100,7 @@ fn winsize(cols: u16, rows: u16) -> libc::winsize {
 
 /// Start `cmd` with a fresh pseudo-terminal as its controlling terminal.
 /// Returns the child and our end (the "master") of the pty.
-fn spawn_in_pty(mut cmd: Command, cols: u16, rows: u16) -> Result<(Child, File)> {
+pub(crate) fn spawn_in_pty(mut cmd: Command, cols: u16, rows: u16) -> Result<(Child, File)> {
     let (mut master, mut slave) = (0, 0);
     let mut ws = winsize(cols, rows);
     let rc = unsafe {
@@ -146,7 +146,7 @@ fn colour(c: vt100::Color, base: u8, out: &mut String) {
 }
 
 /// The escape codes + text that draw one cell exactly as the real screen has it.
-fn cell_bytes(screen: &vt100::Screen, row: u16, col: u16) -> String {
+pub(crate) fn cell_bytes(screen: &vt100::Screen, row: u16, col: u16) -> String {
     let mut s = format!("\x1b[{};{}H", row + 1, col + 1);
     let Some(cell) = screen.cell(row, col) else {
         return s;
@@ -182,7 +182,7 @@ fn sgr(cell: &vt100::Cell) -> String {
 
 /// What's drawn on top of the real screen right now.
 #[derive(Default)]
-struct Overlay {
+pub(crate) struct Overlay {
     cells: Vec<(u16, u16)>,
     /// We moved the cursor away from where the real screen has it.
     moved: bool,
@@ -190,7 +190,7 @@ struct Overlay {
 
 impl Overlay {
     /// Put the covered cells back, then the cursor and pen where the real screen has them.
-    fn erase(&mut self, screen: &vt100::Screen, out: &mut Vec<u8>) {
+    pub(crate) fn erase(&mut self, screen: &vt100::Screen, out: &mut Vec<u8>) {
         if self.cells.is_empty() && !self.moved {
             return;
         }
@@ -203,7 +203,7 @@ impl Overlay {
         out.extend(format!("\x1b[{};{}H", r + 1, c + 1).as_bytes());
     }
 
-    fn draw(
+    pub(crate) fn draw(
         &mut self,
         guesses: &[(u16, u16, char)],
         cursor: Option<(u16, u16)>,
@@ -233,7 +233,7 @@ impl Overlay {
 
 /// Put the terminal back in a sane state if the program on the other side didn't
 /// (say the connection dropped while vim was open).
-fn tidy(screen: &vt100::Screen) {
+pub(crate) fn tidy(screen: &vt100::Screen) {
     let mut s =
         String::from("\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l");
     if screen.alternate_screen() {
@@ -310,7 +310,8 @@ pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished>
         None => Box::new(move |b| (&to_pty).write_all(b).is_ok()),
     };
 
-    let winch = Winch::listen(tx.clone());
+    let tx_winch = tx.clone();
+    let winch = Winch::listen(move || tx_winch.send(Ev::Resize).is_ok());
     let raw = RawMode::on()?;
     let mut parser = vt100::Parser::new(rows, cols, 0);
     let mut ground = Ground::default();

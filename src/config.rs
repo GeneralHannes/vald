@@ -36,6 +36,8 @@ pub struct Config {
     /// network can't learn your typing rhythm. `false` turns that off: about 10 ms less
     /// per key in `vald tty` on a fast link, at the cost of that privacy. Unset: ssh's default.
     pub obscure_keystrokes: Option<bool>,
+    /// "udp" makes `vald tty` use UDP mode by default (like `--udp`).
+    pub transport: Option<String>,
     /// How long the shared connection stays open when idle (ssh ControlPersist).
     #[serde(default = "default_persist")]
     pub persist: String,

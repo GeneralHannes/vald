@@ -8,6 +8,7 @@ mod net;
 mod pty;
 mod shell;
 mod term;
+mod udp;
 
 use std::process::ExitCode;
 
@@ -44,6 +45,10 @@ enum Cmd {
     /// Full terminal on the host (like ssh -t) with instant typing in every program
     Tty {
         host: Option<String>,
+        /// Over encrypted UDP, like mosh: best on very lossy links, survives roaming.
+        /// Needs vald on the host (it copies itself there when it can).
+        #[arg(long)]
+        udp: bool,
         /// Run this instead of your login shell: `vald tty -- htop`
         #[arg(last = true)]
         command: Vec<String>,
@@ -73,6 +78,18 @@ enum Cmd {
     /// (internal) ssh's ProxyCommand: open the TCP connection with TCP_NODELAY
     #[command(name = "__connect", hide = true)]
     Connect { host: String, port: u16 },
+    /// (internal) the host side of UDP mode, started over ssh
+    #[command(name = "__server", hide = true)]
+    Server {
+        #[arg(long)]
+        rows: u16,
+        #[arg(long)]
+        cols: u16,
+        #[arg(long)]
+        term: String,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -87,6 +104,21 @@ fn main() -> ExitCode {
 
 fn real_main() -> Result<i32> {
     let cli = Cli::parse();
+    if let Some(Cmd::Server {
+        rows,
+        cols,
+        term,
+        command,
+    }) = &cli.cmd
+    {
+        let command = (!command.is_empty()).then(|| command.join(" "));
+        return udp::server::serve(udp::server::Args {
+            rows: *rows,
+            cols: *cols,
+            term: term.clone(),
+            command,
+        });
+    }
     if let Some(Cmd::Connect { host, port }) = &cli.cmd {
         // Runs inside ssh, before anything else: no config needed.
         net::connect_and_pass(host, *port, std::time::Duration::from_secs(15))
@@ -106,9 +138,13 @@ fn real_main() -> Result<i32> {
     Ok(match &cli.cmd {
         None => shell::run(&link(&None)?, &cfg.tty_commands, predict)?,
         Some(Cmd::Sh { host }) => shell::run(&link(host)?, &cfg.tty_commands, predict)?,
-        Some(Cmd::Tty { host, command }) => {
+        Some(Cmd::Tty { host, udp, command }) => {
             let script = (!command.is_empty()).then(|| command.join(" "));
-            pty::run(&link(host)?, script.as_deref(), predict)?.code
+            if *udp || cfg.transport.as_deref() == Some("udp") {
+                udp::client::run(&link(host)?, script.as_deref(), predict)?
+            } else {
+                pty::run(&link(host)?, script.as_deref(), predict)?.code
+            }
         }
         Some(Cmd::Run { command }) => commands::run(&link(&None)?, command),
         Some(Cmd::Both { command }) => commands::both(&link(&None)?, command),
@@ -130,7 +166,7 @@ fn real_main() -> Result<i32> {
             }
             0
         }
-        Some(Cmd::Connect { .. }) => unreachable!(),
+        Some(Cmd::Connect { .. } | Cmd::Server { .. }) => unreachable!(),
         Some(Cmd::Config) => {
             println!("{}\n\n{}", config::config_path().display(), config::EXAMPLE);
             0

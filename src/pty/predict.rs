@@ -268,7 +268,8 @@ impl Predictor {
         // is meanwhile means nothing, so contradictions are only judged when it's shown.
         let settled = !screen.hide_cursor();
         let timeout = self.timeout();
-        let trusted_timeout = (timeout * 4).max(Duration::from_millis(1500));
+        // Long: on a badly lossy TCP link a resend can hold the echo up for seconds.
+        let trusted_timeout = (timeout * 4).max(Duration::from_millis(3000));
         let mut confirmed = Vec::new();
         let mut neutral = Vec::new();
         let mut failed = BTreeSet::new();

@@ -41,6 +41,9 @@ installed on the server: just `ssh` and `bash`. It has two modes:
 - **Two machines as one.** `vald both 'df -h /'` runs here and there at once, output
   labelled per machine.
 - **No server install.** It uses your existing keys, agent and `~/.ssh/config`.
+- **Optional UDP mode for terrible networks.** `vald tty --udp` syncs the screen over
+  encrypted UDP like mosh, so lost packets never stall it. It needs vald on the host,
+  and copies itself there when the host has the same OS and CPU.
 
 ## Install
 
@@ -60,6 +63,7 @@ Prebuilt binaries for Linux and macOS (x86_64 and ARM) are on the
 vald sh me@server            # line-mode shell (no config needed)
 vald                         # same, on your default host
 vald tty                     # full terminal with predictive echo
+vald tty --udp               # same over UDP: for lossy links (needs vald on the host)
 vald run df -h               # one command, over the shared connection
 vald both 'uptime; df -h /'  # here AND there at once, output labelled per machine
 vald bench                   # fresh ssh vs shared connection, ms per command
@@ -166,45 +170,55 @@ wrong is ever drawn. A letter that was already on screen never counts as confirm
   (`while true; do :; done`), only programs it starts.
 - Keys typed while a full-screen program is still shutting down go to that program, as
   they would over plain ssh.
-- Prediction covers typing and Backspace. Cursor movement, scrolling and deleting
-  aren't predicted; they arrive at network speed.
-- Line mode survives dropped connections; full-terminal mode (`vald tty`) doesn't yet.
-- On very lossy links (25%+ packet loss) TCP stalls more than mosh's UDP: typing stays
-  instant, but output can lag behind mosh's.
+- Prediction covers typing, Backspace at the end of a line, and ←/→. Other keys
+  (Delete, Ctrl-arrows, scrolling) arrive at network speed.
+- Over ssh, line mode survives dropped connections but `vald tty` doesn't; use
+  `vald tty --udp` for that.
+- UDP mode needs UDP ports 60001-61000 open on the host and vald on it. Like mosh, it
+  draws in the alternate screen, so there's no native scrollback. Ctrl-^ then `.` quits
+  if the host is unreachable.
+- Over ssh on very lossy links (25%+ loss) TCP stalls: typing stays instant, but output
+  lags. That's what `--udp` is for.
 - The remote side needs bash (any version since 3.2, so stock macOS is fine). Unix only
   (Linux, macOS, BSD).
 
 ## Compared with mosh
 
-[mosh](https://mosh.org) pioneered predictive echo, and vald borrows its central idea. Here
-are both on the same simulated 500 ms round trip, typing the same keys at the same moments
-into a stock nvim (mosh 1.4 with default settings; mosh underlines its guesses):
+[mosh](https://mosh.org) pioneered predictive echo, and vald borrows its central idea.
+Here are both on the same simulated 500 ms round trip, typing the same keys at the same
+moments into a stock nvim (mosh 1.4 with default settings; mosh underlines its guesses):
 
 ![mosh on the left, vald on the right, both on a 500 ms link](docs/demo/compare-mosh.gif)
 
-Time from keypress to the letter appearing, measured from these recordings
-([`docs/demo/latency.py`](docs/demo/latency.py)):
+On a real network, emulated by the kernel (`tc netem` in a private network namespace:
+100 ms round trip, packets dropped at random), measured from what's on screen:
 
-| | first letter | instant from | median |
-|---|---|---|---|
-| no prediction | 501 ms | never | 501 ms |
-| mosh 1.4 | 723 ms | 14th key | 0 ms |
-| vald | 501 ms | 8th key | 0 ms |
+| | | 0% loss | 10% loss | 25% loss |
+|---|---|---|---|---|
+| **start** (cold, to a prompt) | ssh | 1321 ms | 1578 ms | 2006 ms |
+| | mosh | 1777 ms | 1782 ms | 2672 ms |
+| | **vald** | **1045 ms** | **1045 ms** | **1778 ms** |
+| **typing** (key → screen, p50 / max) | ssh | 103 / 120 ms | 232 / 706 ms | 447 / 5000 ms |
+| | mosh | 0.1 / 110 ms | 0.1 / 160 ms | 0.1 / 208 ms |
+| | **vald --udp** | **0.1 / 100 ms** | **0.1 / 101 ms** | **0.1 / 101 ms** |
+| **screen age** (p50 / p99) | ssh | 60 / 72 ms | 113 / 645 ms | 2018 / 8868 ms |
+| | mosh | 86 / 118 ms | 91 / 214 ms | 99 / 325 ms |
+| | vald (ssh) | 60 / 71 ms | 110 / 374 ms | 484 / 3226 ms |
+| | **vald --udp** | **61 / 71 ms** | **63 / 94 ms** | **65 / 112 ms** |
 
-Once warmed up, both are instant. vald gets there a little sooner: it shows guesses as
-soon as the first one is confirmed, and it draws output the moment it arrives, while mosh
-paces its screen updates (up to 250 ms apart on a slow link).
+"Screen age" is how out of date the screen is while a program prints continuously: the
+remote side prints its clock every 20 ms and the client measures the newest one visible.
+mosh paces its screen updates to the link; vald's UDP mode sends a diff as soon as
+anything changes (at most every 8 ms), always from a screen the client has confirmed, so
+a lost datagram is simply replaced by the next one.
 
 Both survive a network change or a laptop sleep (vald's line mode reattaches to the same
-shell and replays what you missed). Where mosh is still ahead: very lossy links, where
-its UDP protocol keeps the screen fresher, and predicting more than typing. What vald has
-instead: **nothing to install on the server** and no UDP ports to open (it runs over your
-normal ssh), a much faster start, and a line-mode shell with remote Tab completion and
-tools for working across machines.
+shell and replays what you missed; UDP mode follows the client to its new address).
+vald needs **nothing installed on the server** unless you use `--udp`, starts faster, and
+adds a line-mode shell with remote Tab completion and tools for working across machines.
 
-<sub>How the delay was simulated: 250 ms each way for both, via `VALD_LAG_MS` for vald
-and a UDP relay ([`udpdelay.py`](docs/demo/udpdelay.py)) between mosh-client and
-mosh-server. Run [`docs/demo/render.sh`](docs/demo/render.sh) to reproduce.</sub>
+<sub>How: mosh vs vald demo with the delay simulated (`VALD_LAG_MS` for vald, a UDP relay
+for mosh: [`docs/demo`](docs/demo)); network table with real kernel delay and loss.</sub>
 
 ## License
 
