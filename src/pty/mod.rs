@@ -1,0 +1,325 @@
+//! Full-terminal mode with predictive echo: instant typing in any program, vim included.
+//!
+//! ```text
+//!  keyboard ──▶ vald ──────────────▶ ssh -t (in a local pty) ──▶ the host
+//!               │  guess, draw now                                  │
+//!  terminal ◀───┴── real output, passed straight through ◀──────────┘
+//!                   + a copy fed to a terminal emulator (vt100)
+//! ```
+//!
+//! The remote output goes to your terminal untouched, so colours, mouse, scrollback,
+//! titles and the rest all work. Alongside, vald keeps its own copy of the screen so it
+//! knows where the cursor is and what each cell holds. Guesses (see `predict`) are drawn
+//! on top; just before the next real output is passed through, the cells they covered
+//! are put back exactly as the real screen has them.
+
+mod ground;
+pub mod predict;
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+use crate::link::Link;
+use crate::term::{self, Delayed, Keyboard, RawMode};
+use ground::Ground;
+use predict::{Predict, Predictor};
+
+/// Where typed keys go: straight to the pty, or through a delay.
+type KeySink = Box<dyn Fn(&[u8]) -> bool>;
+
+enum Ev {
+    Key(Vec<u8>),
+    Out(Vec<u8>),
+    Closed,
+}
+
+fn winsize(cols: u16, rows: u16) -> libc::winsize {
+    libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+/// Start `cmd` with a fresh pseudo-terminal as its controlling terminal.
+/// Returns the child and our end (the "master") of the pty.
+fn spawn_in_pty(mut cmd: Command, cols: u16, rows: u16) -> Result<(Child, File)> {
+    let (mut master, mut slave) = (0, 0);
+    let mut ws = winsize(cols, rows);
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut ws,
+        )
+    };
+    if rc != 0 {
+        bail!("openpty failed: {}", std::io::Error::last_os_error());
+    }
+    unsafe { libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    cmd.stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave));
+    unsafe {
+        cmd.pre_exec(|| {
+            // A new session whose controlling terminal is the pty (now on fd 0).
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().context("starting ssh")?;
+    drop(cmd); // closes our copies of the slave
+    Ok((child, unsafe { File::from_raw_fd(master) }))
+}
+
+/// SGR codes for a colour; `base` is 30 for foreground, 40 for background.
+fn colour(c: vt100::Color, base: u8, out: &mut String) {
+    match c {
+        vt100::Color::Default => out.push_str(&format!(";{}", base + 9)),
+        vt100::Color::Idx(n) if n < 8 => out.push_str(&format!(";{}", base + n)),
+        vt100::Color::Idx(n) if n < 16 => out.push_str(&format!(";{}", base + 60 + n - 8)),
+        vt100::Color::Idx(n) => out.push_str(&format!(";{};5;{n}", base + 8)),
+        vt100::Color::Rgb(r, g, b) => out.push_str(&format!(";{};2;{r};{g};{b}", base + 8)),
+    }
+}
+
+/// The escape codes + text that draw one cell exactly as the real screen has it.
+fn cell_bytes(screen: &vt100::Screen, row: u16, col: u16) -> String {
+    let mut s = format!("\x1b[{};{}H", row + 1, col + 1);
+    let Some(cell) = screen.cell(row, col) else {
+        return s;
+    };
+    let mut sgr = String::from("\x1b[0");
+    if cell.bold() {
+        sgr += ";1";
+    }
+    if cell.dim() {
+        sgr += ";2";
+    }
+    if cell.italic() {
+        sgr += ";3";
+    }
+    if cell.underline() {
+        sgr += ";4";
+    }
+    if cell.inverse() {
+        sgr += ";7";
+    }
+    colour(cell.fgcolor(), 30, &mut sgr);
+    colour(cell.bgcolor(), 40, &mut sgr);
+    s += &sgr;
+    s += "m";
+    let text = cell.contents();
+    s += if text.is_empty() { " " } else { text };
+    s
+}
+
+/// What's drawn on top of the real screen right now.
+#[derive(Default)]
+struct Overlay {
+    cells: Vec<(u16, u16)>,
+}
+
+impl Overlay {
+    /// Put the covered cells back, then the cursor and pen where the real screen has them.
+    fn erase(&mut self, screen: &vt100::Screen, out: &mut Vec<u8>) {
+        if self.cells.is_empty() {
+            return;
+        }
+        for (r, c) in self.cells.drain(..) {
+            out.extend(cell_bytes(screen, r, c).as_bytes());
+        }
+        out.extend(screen.attributes_formatted());
+        let (r, c) = screen.cursor_position();
+        out.extend(format!("\x1b[{};{}H", r + 1, c + 1).as_bytes());
+    }
+
+    fn draw(&mut self, guesses: &[(u16, u16, char)], screen: &vt100::Screen, out: &mut Vec<u8>) {
+        let Some(&(last_r, last_c, _)) = guesses.last() else {
+            return;
+        };
+        out.extend(screen.attributes_formatted());
+        for &(r, c, ch) in guesses {
+            out.extend(format!("\x1b[{};{}H{ch}", r + 1, c + 1).as_bytes());
+            self.cells.push((r, c));
+        }
+        // The cursor sits after the last guess, where the real one will end up.
+        out.extend(format!("\x1b[{};{}H", last_r + 1, last_c + 2).as_bytes());
+    }
+}
+
+/// Put the terminal back in a sane state if the program on the other side didn't
+/// (say the connection dropped while vim was open).
+fn tidy(screen: &vt100::Screen) {
+    let mut s =
+        String::from("\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l");
+    if screen.alternate_screen() {
+        s += "\x1b[?1049l";
+    }
+    term::put(&s);
+}
+
+/// How a full-terminal session ended.
+pub struct Finished {
+    pub code: i32,
+    /// Keys typed after the program on the other side had already exited. In a real
+    /// terminal these would wait for whatever runs next, so we hand them back.
+    pub leftover: Vec<u8>,
+}
+
+/// Run `script` on the host (or a login shell if None) in a real terminal, with
+/// predictive echo.
+pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished> {
+    let (cols, rows) = term::size();
+    let cmd = match (script, link.is_local()) {
+        (Some(s), _) => link.script(&["-t", "-q"], s),
+        (None, true) => Command::new(std::env::var("SHELL").unwrap_or_else(|_| "sh".into())),
+        (None, false) => link.ssh(&["-t", "-q"]),
+    };
+    let (mut child, master) = spawn_in_pty(cmd, cols, rows)?;
+    let to_pty = master.try_clone()?;
+    let mut from_pty = master.try_clone()?;
+    let lag = term::lag();
+
+    let (tx, rx) = mpsc::channel();
+    let ended = Arc::new(AtomicBool::new(false));
+    let ended_reader = ended.clone();
+    // Output from the other side (optionally held back to simulate a slow network).
+    let tx_out = tx.clone();
+    let deliver_out = lag.map(|d| {
+        let t = tx_out.clone();
+        Delayed::new(d, move |bytes| t.send(Ev::Out(bytes)).is_ok())
+    });
+    thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match from_pty.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    ended_reader.store(true, Ordering::SeqCst);
+                    break;
+                }
+                Ok(n) => {
+                    let bytes = buf[..n].to_vec();
+                    let sent = match &deliver_out {
+                        Some(d) => d.send(bytes),
+                        None => tx_out.send(Ev::Out(bytes)).is_ok(),
+                    };
+                    if !sent {
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(d) = lag {
+            thread::sleep(d + Duration::from_millis(20)); // let delayed output drain first
+        }
+        let _ = tx_out.send(Ev::Closed);
+    });
+    let tx_keys = tx.clone();
+    let keyboard = Keyboard::spawn(move |bytes| tx_keys.send(Ev::Key(bytes)).is_ok());
+    // Keys to the other side (optionally delayed too).
+    let send_keys: KeySink = match lag {
+        Some(d) => {
+            let mut w = to_pty.try_clone()?;
+            let delayed = Delayed::new(d, move |b: Vec<u8>| w.write_all(&b).is_ok());
+            Box::new(move |b| delayed.send(b.to_vec()))
+        }
+        None => Box::new(move |b| (&to_pty).write_all(b).is_ok()),
+    };
+
+    let raw = RawMode::on()?;
+    let mut parser = vt100::Parser::new(rows, cols, 0);
+    let mut ground = Ground::default();
+    let mut predictor = Predictor::new(mode);
+    let mut overlay = Overlay::default();
+    let mut size = (cols, rows);
+    let mut leftover = Vec::new();
+
+    loop {
+        let ev = rx.recv_timeout(Duration::from_millis(40));
+        let now = Instant::now();
+        let mut out = Vec::new();
+        match ev {
+            Ok(Ev::Key(bytes)) => {
+                if ended.load(Ordering::SeqCst) {
+                    leftover.extend_from_slice(&bytes);
+                    continue;
+                }
+                if !send_keys(&bytes) {
+                    break;
+                }
+                predictor.typed(&bytes, parser.screen(), now);
+                if ground.at_ground() {
+                    overlay.erase(parser.screen(), &mut out);
+                    overlay.draw(&predictor.visible(), parser.screen(), &mut out);
+                }
+            }
+            Ok(Ev::Out(bytes)) => {
+                overlay.erase(parser.screen(), &mut out);
+                out.extend_from_slice(&bytes);
+                parser.process(&bytes);
+                ground.feed(&bytes);
+                predictor.output(parser.screen(), now);
+                if ground.at_ground() {
+                    overlay.draw(&predictor.visible(), parser.screen(), &mut out);
+                }
+            }
+            Ok(Ev::Closed) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                let now_size = term::size();
+                if now_size != size {
+                    size = now_size;
+                    let ws = winsize(size.0, size.1);
+                    unsafe {
+                        libc::ioctl(
+                            std::os::fd::AsRawFd::as_raw_fd(&master),
+                            libc::TIOCSWINSZ,
+                            &ws,
+                        )
+                    };
+                    parser.screen_mut().set_size(size.1, size.0);
+                }
+                if predictor.check(parser.screen(), now) && ground.at_ground() {
+                    overlay.erase(parser.screen(), &mut out);
+                    overlay.draw(&predictor.visible(), parser.screen(), &mut out);
+                }
+            }
+        }
+        if !out.is_empty() {
+            term::put_bytes(&out);
+        }
+    }
+
+    let mut out = Vec::new();
+    overlay.erase(parser.screen(), &mut out);
+    term::put_bytes(&out);
+    tidy(parser.screen());
+    drop(keyboard);
+    while let Ok(ev) = rx.try_recv() {
+        if let Ev::Key(bytes) = ev {
+            leftover.extend_from_slice(&bytes);
+        }
+    }
+    drop(raw);
+    let status = child.wait()?;
+    Ok(Finished {
+        code: status.code().unwrap_or(1),
+        leftover,
+    })
+}

@@ -3,7 +3,9 @@
 mod commands;
 mod config;
 mod link;
+mod pty;
 mod shell;
+mod term;
 
 use std::process::ExitCode;
 
@@ -25,6 +27,10 @@ struct Cli {
     #[arg(short = 'H', long, global = true, env = "VALD_HOST")]
     host: Option<String>,
 
+    /// Instant echo of typed keys in full-screen programs [default: adaptive]
+    #[arg(long, global = true, value_enum, env = "VALD_PREDICT")]
+    predict: Option<pty::predict::Predict>,
+
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -33,7 +39,7 @@ struct Cli {
 enum Cmd {
     /// Shell on the host with instant local typing (the default)
     Sh { host: Option<String> },
-    /// Plain ssh shell: every key goes over the network
+    /// Full terminal on the host (like ssh -t) with instant typing in every program
     Tty { host: Option<String> },
     /// Run a command on the host
     Run {
@@ -77,10 +83,12 @@ fn real_main() -> Result<i32> {
         Ok(Link::new(cfg.resolve(wanted)?, &cfg.persist))
     };
 
+    let predict = cli.predict.or(cfg.predict).unwrap_or_default();
+
     Ok(match &cli.cmd {
-        None => shell::run(&link(&None)?, &cfg.tty_commands)?,
-        Some(Cmd::Sh { host }) => shell::run(&link(host)?, &cfg.tty_commands)?,
-        Some(Cmd::Tty { host }) => commands::tty(&link(host)?),
+        None => shell::run(&link(&None)?, &cfg.tty_commands, predict)?,
+        Some(Cmd::Sh { host }) => shell::run(&link(host)?, &cfg.tty_commands, predict)?,
+        Some(Cmd::Tty { host }) => pty::run(&link(host)?, None, predict)?.code,
         Some(Cmd::Run { command }) => commands::run(&link(&None)?, command),
         Some(Cmd::Both { command }) => commands::both(&link(&None)?, command),
         Some(Cmd::Up { host }) => commands::up(&link(host)?),

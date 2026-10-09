@@ -1,0 +1,3 @@
+default = "server"
+[hosts.server]
+ssh = "local"

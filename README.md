@@ -1,32 +1,40 @@
 # vald
 
-**A remote shell over ssh where typing is instant.**
+**A remote shell over ssh where typing is instant, even in vim.**
+
+![nvim over a 500 ms link: without prediction on the left, vald on the right](docs/demo/compare.gif)
 
 With plain ssh, every key you press travels to the server and back before it shows up.
 That's fine on a LAN. On hotel Wi-Fi, a phone hotspot or another continent, it means
 typing into treacle.
 
-vald splits the job in two. You edit the command line **locally**, so every key, arrow
-and backspace is instant. When you press Enter, the finished line goes to the remote
-machine, where one long-lived bash runs it and streams the output back.
+vald shows your keystrokes **before** the other machine answers, and needs nothing
+installed on the server: just `ssh` and `bash`. It has two modes:
 
-```
-  your terminal                          the remote machine
-  ┌───────────────────────┐   one ssh    ┌────────────────┐
-  │ line editor, history, │──line+Enter─▶│ bash, waiting  │
-  │ prompt (all local)    │◀──output─────│ for lines      │
-  └───────────────────────┘              └────────────────┘
-```
+- **Line mode** (`vald`, `vald sh`). You edit the command line locally, so every key,
+  arrow and backspace is instant, with remote Tab completion and history. When you press
+  Enter, the line goes to a long-lived bash on the other machine.
+- **Full-terminal mode** (`vald tty`, and automatically for `vim`, `htop`, `less`…). A
+  real remote terminal, with vald predicting what each key will show and drawing it at
+  once, like [mosh](https://mosh.org). Wrong guesses are never shown, so vim's normal
+  mode and password prompts behave exactly as they would over plain ssh.
 
-- **Instant typing.** Editing, history and the prompt are all local.
+![line mode: remote Tab completion, history, and nvim inside the same session](docs/demo/shell.gif)
+
+<sub>Both demos are real recordings of vald, with the network delay simulated
+(`VALD_LAG_MS`). See [`docs/demo`](docs/demo) to re-record them.</sub>
+
+## Features
+
+- **Instant typing everywhere.** Local line editing in the shell; predictive echo in
+  full-screen programs.
 - **Remote Tab completion.** Files and commands complete against the *remote* machine.
 - **It's a real shell.** `cd`, `export`, aliases and functions persist between commands.
-- **Full-screen apps still work.** `vim`, `htop`, `less`, `sudo`… switch automatically to a
-  real ssh terminal for that one command, then you're back in line mode.
 - **Fast connections.** One shared ssh connection (ControlMaster) means no handshake per
   command. `vald run` and `vald both` reuse it.
-- **No server install.** It needs only `ssh` and `bash` on the other end, and it uses your
-  existing keys, agent and `~/.ssh/config`.
+- **Two machines as one.** `vald both 'df -h /'` runs here and there at once, output
+  labelled per machine.
+- **No server install.** It uses your existing keys, agent and `~/.ssh/config`.
 
 ## Install
 
@@ -43,16 +51,20 @@ Prebuilt binaries for Linux and macOS (x86_64 and ARM) are on the
 ## Use
 
 ```sh
-vald sh me@server            # instant-typing shell (no config needed)
+vald sh me@server            # line-mode shell (no config needed)
 vald                         # same, on your default host
+vald tty                     # full terminal with predictive echo
 vald run df -h               # one command, over the shared connection
 vald both 'uptime; df -h /'  # here AND there at once, output labelled per machine
-vald tty                     # plain ssh, when you want it
 vald bench                   # fresh ssh vs shared connection, ms per command
 vald up | status | down      # manage the shared connection
 ```
 
-In the shell:
+`--predict adaptive|always|never` controls the predictive echo. `adaptive` (the
+default) only turns it on when the round trip is over 30 ms, so it stays out of the way
+on a LAN.
+
+In line mode:
 
 | Key | Does |
 |---|---|
@@ -83,37 +95,53 @@ ssh = "me@macbook.local"
 
 Then `vald sh mac`, `vald -H mac run uptime`, or `VALD_HOST=mac vald`.
 
-The host `local` runs everything on this machine, which is handy for trying vald out.
+The host `local` runs everything on this machine. Add `VALD_LAG_MS=200` to feel what
+vald does on a slow link without leaving your desk.
 
 ## How it works
 
-1. `ssh -T host` starts your login shell (for your normal `PATH`), which `exec`s a plain
-   `bash` that reads commands from vald.
-2. Each line you enter is sent as `eval '<line>' </dev/null`, followed by a `printf` of a
-   hidden marker (`\x1e<exit code> <cwd>\x1e`). When vald sees the marker, the command
-   is done, and it has the exit code and directory for the next prompt.
-3. Tab sends a small `compgen` query to the same bash; the answers come back between
-   markers.
-4. Ctrl-C runs `pkill -INT -P <bash pid>` over the shared connection.
+**Line mode.** `ssh -T host` starts your login shell (for your normal `PATH`), which
+`exec`s a plain `bash` that reads commands from vald. Each line you enter is sent as
+`eval '<line>' </dev/null` plus a hidden marker (`\x1e<exit code> <cwd>\x1e`), so vald
+knows when it's done, how it went and where you are. Tab sends a `compgen` query to the
+same bash.
+
+**Full-terminal mode.** vald runs `ssh -t` inside a local pseudo-terminal and passes the
+output straight through to your terminal, untouched, so colours, mouse and scrollback all
+work. It also feeds a copy to a terminal emulator ([vt100](https://crates.io/crates/vt100))
+to know where the cursor is and what every cell holds. When you type a letter, vald draws
+it at the cursor right away. When the real screen arrives, the cells it covered are
+restored exactly and the real output takes over.
+
+Guesses are grouped into *epochs*, an idea borrowed from mosh. Every control key (Enter,
+Esc, arrows) starts a new one, and a new epoch's guesses stay **hidden** until one is
+confirmed by the real screen. So in vim insert mode the first letter waits for the network
+and the rest are instant, while in normal mode (where `j` moves instead of typing) nothing
+wrong is ever drawn. A letter that was already on screen never counts as confirmation.
 
 ## Limitations
 
-- Commands run without a terminal, so tools that only colour or format when attached to
-  one (`ls`, `grep` are handled) print plainly. Use `vald tty`, or add the program to
-  `tty_commands`.
-- A command that reads its own input (`read`, a `y/N` prompt) gets end-of-file. Run those
-  via `vald tty`.
-- Ctrl-C can't stop a loop running inside bash itself (`while true; do :; done`), only
-  programs it starts.
-- The remote side needs bash (any version since 3.2, so stock macOS is fine).
-- Unix only (Linux, macOS, BSD).
+- Line mode runs commands without a terminal: programs that only colour or format when
+  attached to one print plainly (`ls` and `grep` are handled), and a command that reads
+  its own input (`read`, a `y/N` prompt) gets end-of-file. Use `vald tty`, or add the
+  program to `tty_commands` in the config.
+- Ctrl-C in line mode can't stop a loop running inside bash itself
+  (`while true; do :; done`), only programs it starts.
+- Keys typed while a full-screen program is still shutting down go to that program, as
+  they would over plain ssh.
+- Prediction covers typing and Backspace. Cursor movement, scrolling and deleting
+  aren't predicted; they arrive at network speed.
+- Unlike mosh, vald runs over a normal ssh connection: it doesn't survive a change of
+  network or a laptop sleep.
+- The remote side needs bash (any version since 3.2, so stock macOS is fine). Unix only
+  (Linux, macOS, BSD).
 
 ## Compared with mosh
 
-[mosh](https://mosh.org) predicts what each keystroke will do *anywhere* on screen, even
-inside vim, and survives roaming between networks. It needs a server install and UDP ports.
-vald is narrower: it makes the **command line** instant, and needs nothing on the server
-but ssh and bash. Use mosh if you live in remote vim; use vald if you mostly run commands.
+[mosh](https://mosh.org) pioneered predictive echo and adds roaming (it keeps working
+when your IP changes), but it needs `mosh-server` installed and UDP ports open. vald gives
+you the instant typing over plain ssh with nothing to install on the server, plus a
+line-mode shell with remote completion and tools for working across machines.
 
 ## License
 

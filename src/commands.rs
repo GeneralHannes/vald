@@ -35,14 +35,6 @@ pub fn control(link: &Link, op: &str) -> i32 {
     code(link.control(op).status())
 }
 
-pub fn tty(link: &Link) -> i32 {
-    if link.is_local() {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
-        return code(Command::new(shell).status());
-    }
-    code(link.ssh(&["-t"]).status())
-}
-
 pub fn run(link: &Link, words: &[String]) -> i32 {
     code(link.script(&[], &words.join(" ")).status())
 }

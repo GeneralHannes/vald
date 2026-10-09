@@ -30,6 +30,8 @@ pub struct Config {
     /// Extra programs that need a real terminal (added to the built-in list).
     #[serde(default)]
     pub tty_commands: Vec<String>,
+    /// Instant echo in full-screen programs: "adaptive" (default), "always" or "never".
+    pub predict: Option<crate::pty::predict::Predict>,
     /// How long the shared connection stays open when idle (ssh ControlPersist).
     #[serde(default = "default_persist")]
     pub persist: String,
@@ -91,6 +93,7 @@ ssh = "me@linux-box.local"
 ssh = "me@macbook.local"
 
 # optional:
+# predict = "adaptive"           # instant echo in vim etc: adaptive | always | never
 # persist = "4h"                 # keep the shared connection this long when idle
 # tty_commands = ["k9s", "mc"]   # more programs that need a real terminal
 "#;

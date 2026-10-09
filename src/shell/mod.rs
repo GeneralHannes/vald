@@ -22,15 +22,14 @@ mod remote;
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::{ChildStdin, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
 use crate::link::{Link, sq};
+use crate::pty::{self, predict::Predict};
+use crate::term::{self, Delayed, Keyboard, RawMode, cols, put};
 use editor::{Editor, visible_width};
 use history::History;
 use keys::Key;
@@ -102,75 +101,6 @@ enum Mode {
     /// Waiting for completions of the word starting at this index.
     Completing(usize),
     Tty,
-}
-
-/// Raw mode: keys arrive one by one, the terminal echoes nothing (we draw everything),
-/// and Ctrl-C is just a byte. Dropping this restores the terminal.
-struct RawMode;
-
-impl RawMode {
-    fn on() -> Result<RawMode> {
-        crossterm::terminal::enable_raw_mode().context("switching the terminal to raw mode")?;
-        Ok(RawMode)
-    }
-}
-
-impl Drop for RawMode {
-    fn drop(&mut self) {
-        let _ = crossterm::terminal::disable_raw_mode();
-    }
-}
-
-fn cols() -> usize {
-    crossterm::terminal::size()
-        .map(|(c, _)| c as usize)
-        .unwrap_or(80)
-}
-
-fn put(s: &str) {
-    let mut out = io::stdout().lock();
-    let _ = out.write_all(s.as_bytes());
-    let _ = out.flush();
-}
-
-/// While a full-screen command runs, Ctrl-C / Ctrl-Z / Ctrl-\ belong to it, not to us.
-/// A do-nothing handler (rather than "ignore") is reset to default in child processes.
-fn shield_signals() {
-    extern "C" fn nothing(_: libc::c_int) {}
-    let handler = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    unsafe {
-        libc::signal(libc::SIGINT, handler);
-        libc::signal(libc::SIGQUIT, handler);
-        libc::signal(libc::SIGTSTP, handler);
-    }
-}
-
-/// Reads the keyboard on its own thread. Pausable: while a full-screen command owns the
-/// terminal we must not steal its keys, so we only read once poll() says there's input
-/// and we aren't paused.
-fn spawn_keyboard(tx: Sender<Ev>, paused: Arc<AtomicBool>) {
-    thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        loop {
-            if paused.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(15));
-                continue;
-            }
-            let mut pfd = libc::pollfd {
-                fd: 0,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
-            if ready <= 0 || paused.load(Ordering::SeqCst) {
-                continue;
-            }
-            let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 || tx.send(Ev::Input(buf[..n as usize].to_vec())).is_err() {
-                break;
-            }
-        }
-    });
 }
 
 /// `~` for home, and long paths shortened like fish does: /u/l/share/fonts.
@@ -245,10 +175,25 @@ fn common_prefix(items: &[String]) -> String {
     first[..len].to_string()
 }
 
+/// The remote bash's input; with VALD_LAG_MS set, writes arrive late on purpose.
+enum ToBash {
+    Now(ChildStdin),
+    Late(Delayed<Vec<u8>>),
+}
+
+impl ToBash {
+    fn send(&mut self, b: &[u8]) -> bool {
+        match self {
+            ToBash::Now(w) => w.write_all(b).and_then(|_| w.flush()).is_ok(),
+            ToBash::Late(d) => d.send(b.to_vec()),
+        }
+    }
+}
+
 struct Session<'a> {
     link: &'a Link,
     tty_extra: &'a [String],
-    to_bash: ChildStdin,
+    to_bash: ToBash,
     mode: Mode,
     ed: Editor,
     history: History,
@@ -266,7 +211,8 @@ struct Session<'a> {
     prompt_width: usize,
     cols_sent: usize,
     last_out: u8,
-    paused: Arc<AtomicBool>,
+    keyboard: Keyboard,
+    predict: Predict,
     tx: Sender<Ev>,
     raw: Option<RawMode>,
 }
@@ -303,10 +249,7 @@ impl Session<'_> {
     }
 
     fn send(&mut self, text: &str) -> bool {
-        self.to_bash
-            .write_all(text.as_bytes())
-            .and_then(|_| self.to_bash.flush())
-            .is_ok()
+        self.to_bash.send(text.as_bytes())
     }
 
     /// Typed bytes while editing. Returns false to end the session.
@@ -422,35 +365,22 @@ impl Session<'_> {
         true
     }
 
-    /// Run one command over a real terminal, then come back to line mode.
+    /// Run one command in a real terminal (with predictive echo), then come back.
     fn run_tty(&mut self, line: String) {
         let inner = format!("cd {} 2>/dev/null; {line}", sq(&self.dir));
         let script = format!("exec \"$SHELL\" -lc {}", sq(&inner));
-        let mut cmd = self.link.script(&["-t", "-q"], &script);
-        // The child gets the real terminal, in normal mode; our keyboard reader steps aside.
-        self.paused.store(true, Ordering::SeqCst);
+        // The full-terminal runner owns the keyboard and terminal mode until it's done.
+        self.keyboard.pause();
         self.raw = None;
-        match cmd
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
-            Ok(mut child) => {
-                let tx = self.tx.clone();
-                thread::spawn(move || {
-                    let _ = child.wait();
-                    let _ = tx.send(Ev::TtyDone);
-                });
-                self.mode = Mode::Tty;
-            }
-            Err(e) => {
-                self.raw = RawMode::on().ok();
-                self.paused.store(false, Ordering::SeqCst);
-                put(&format!("vald: could not start ssh: {e}\r\n"));
-                self.redraw();
-            }
+        let result = pty::run(self.link, Some(&script), self.predict);
+        self.raw = RawMode::on().ok();
+        match result {
+            Ok(done) => self.ahead.extend_from_slice(&done.leftover),
+            Err(e) => put(&format!("vald: {e:#}\r\n")),
         }
+        self.mode = Mode::Tty;
+        let _ = self.tx.send(Ev::TtyDone);
+        self.keyboard.resume();
     }
 
     /// Ctrl-C while a command runs: interrupt bash's children on the host.
@@ -575,7 +505,6 @@ impl Session<'_> {
                     self.interrupt();
                     true
                 }
-                Mode::Tty => true, // the child reads the terminal itself
                 _ => {
                     self.ahead.extend_from_slice(&bytes);
                     true
@@ -617,8 +546,6 @@ impl Session<'_> {
                 _ => true,
             },
             Ev::TtyDone => {
-                self.raw = RawMode::on().ok();
-                self.paused.store(false, Ordering::SeqCst);
                 self.last_out = b'\n';
                 self.ready()
             }
@@ -633,7 +560,7 @@ impl Session<'_> {
     }
 }
 
-pub fn run(link: &Link, tty_extra: &[String]) -> Result<i32> {
+pub fn run(link: &Link, tty_extra: &[String], predict: Predict) -> Result<i32> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("`vald sh` needs a terminal; use `vald run` in scripts");
     }
@@ -645,10 +572,17 @@ pub fn run(link: &Link, tty_extra: &[String]) -> Result<i32> {
         .stdout(Stdio::piped())
         .spawn()
         .context("starting ssh")?;
-    let mut to_bash = child.stdin.take().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
     let from_bash = child.stdout.take().unwrap();
     let cols_now = cols();
-    to_bash.write_all(format!("export COLUMNS={cols_now}\n{SETUP}").as_bytes())?;
+    stdin.write_all(format!("export COLUMNS={cols_now}\n{SETUP}").as_bytes())?;
+    let lag = term::lag();
+    let to_bash = match lag {
+        Some(d) => ToBash::Late(Delayed::new(d, move |b: Vec<u8>| {
+            stdin.write_all(&b).and_then(|_| stdin.flush()).is_ok()
+        })),
+        None => ToBash::Now(stdin),
+    };
 
     let (tx, rx) = mpsc::channel();
     let tx_remote = tx.clone();
@@ -656,21 +590,26 @@ pub fn run(link: &Link, tty_extra: &[String]) -> Result<i32> {
         let mut from_bash = from_bash;
         let mut splitter = Splitter::default();
         let mut chunk = [0u8; 16384];
+        let t = tx_remote.clone();
+        let late = lag.map(|d| Delayed::new(d, move |ev| t.send(ev).is_ok()));
+        let deliver = |ev: Ev| match &late {
+            Some(d) => d.send(ev),
+            None => tx_remote.send(ev).is_ok(),
+        };
         while let Ok(n) = from_bash.read(&mut chunk) {
             if n == 0 {
                 break;
             }
             for msg in splitter.feed(&chunk[..n]) {
-                if tx_remote.send(Ev::Remote(msg)).is_err() {
+                if !deliver(Ev::Remote(msg)) {
                     return;
                 }
             }
         }
-        let _ = tx_remote.send(Ev::RemoteGone);
+        deliver(Ev::RemoteGone);
     });
-    let paused = Arc::new(AtomicBool::new(false));
-    spawn_keyboard(tx.clone(), paused.clone());
-    shield_signals();
+    let tx_keys = tx.clone();
+    let keyboard = Keyboard::spawn(move |b| tx_keys.send(Ev::Input(b)).is_ok());
 
     let raw = RawMode::on()?;
     put(&format!(
@@ -700,7 +639,8 @@ pub fn run(link: &Link, tty_extra: &[String]) -> Result<i32> {
         prompt_width: 0,
         cols_sent: cols_now,
         last_out: b'\n',
-        paused,
+        keyboard,
+        predict,
         tx,
         raw: Some(raw),
     };
