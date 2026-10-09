@@ -3,3 +3,4 @@ scene/state/
 scene/home/.local/
 scene/home/.cache/
 scene/home/.bash_history
+__pycache__/

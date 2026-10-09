@@ -138,10 +138,34 @@ wrong is ever drawn. A letter that was already on screen never counts as confirm
 
 ## Compared with mosh
 
-[mosh](https://mosh.org) pioneered predictive echo and adds roaming (it keeps working
-when your IP changes), but it needs `mosh-server` installed and UDP ports open. vald gives
-you the instant typing over plain ssh with nothing to install on the server, plus a
-line-mode shell with remote completion and tools for working across machines.
+[mosh](https://mosh.org) pioneered predictive echo, and vald borrows its central idea. Here
+are both on the same simulated 500 ms round trip, typing the same keys at the same moments
+into a stock nvim (mosh 1.4 with default settings; mosh underlines its guesses):
+
+![mosh on the left, vald on the right, both on a 500 ms link](docs/demo/compare-mosh.gif)
+
+Time from keypress to the letter appearing, measured from these recordings
+([`docs/demo/latency.py`](docs/demo/latency.py)):
+
+| | first letter | instant from | median |
+|---|---|---|---|
+| no prediction | 501 ms | never | 501 ms |
+| mosh 1.4 | 723 ms | 14th key | 0 ms |
+| vald | 501 ms | 8th key | 0 ms |
+
+Once warmed up, both are instant. vald gets there a little sooner: it shows guesses as
+soon as the first one is confirmed, and it draws output the moment it arrives, while mosh
+paces its screen updates (up to 250 ms apart on a slow link).
+
+What mosh has that vald doesn't: **roaming** (it survives a network change or a laptop
+sleep, because it runs over UDP with its own protocol) and predicting more than typing.
+What vald has instead: **nothing to install on the server** and no UDP ports to open (it
+runs over your normal ssh), plus a line-mode shell with remote Tab completion and tools
+for working across machines.
+
+<sub>How the delay was simulated: 250 ms each way for both, via `VALD_LAG_MS` for vald
+and a UDP relay ([`udpdelay.py`](docs/demo/udpdelay.py)) between mosh-client and
+mosh-server. Run [`docs/demo/render.sh`](docs/demo/render.sh) to reproduce.</sub>
 
 ## License
 

@@ -30,8 +30,11 @@ def record(out, argv, steps, cols=64, rows=16, lag="150", env_extra=None, speed=
         if kind == "wait": pump(val)
         elif kind == "type":
             for ch in val:
+                events.append([round(time.time()-t0, 4), "i", ch])
                 os.write(fd, ch.encode()); pump(random.uniform(*speed))
-        elif kind == "key": os.write(fd, val.encode()); pump(0.05)
+        elif kind == "key":
+            events.append([round(time.time()-t0, 4), "i", val])
+            os.write(fd, val.encode()); pump(0.05)
     pump(0.5)
     with open(out, "w") as f:
         f.write(json.dumps({"version": 2, "width": cols, "height": rows, "env": {"TERM": "xterm-256color"}}) + "\n")

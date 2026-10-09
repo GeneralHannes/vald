@@ -9,13 +9,22 @@ def reset():
 if not os.path.exists(f"{D}/notes.orig"): shutil.copy(f"{D}/home/shop/notes.md", f"{D}/notes.orig")
 
 nvim = [("wait", 2.0), ("type", "cd shop && nvim notes.md"), ("key", "\r"), ("wait", 2.2),
-        ("key", "G"), ("wait", 0.5), ("key", "o"), ("wait", 0.5),
+        ("key", "G"), ("wait", 0.5), ("key", "A"), ("wait", 0.5), ("key", "\r"), ("wait", 0.6),
         ("type", "- publish to the AUR and Homebrew"), ("wait", 0.4), ("key", "\x1b"), ("wait", 0.7),
         ("type", ":wq"), ("key", "\r"), ("wait", 1.2)]
-for mode in ([] if "shell" in sys.argv else ["never", "adaptive"]):
+only = sys.argv[1] if len(sys.argv) > 1 else None
+for mode in ["never", "adaptive"] if only in (None, "nvim") else []:
     reset()
     record(f"{D}/../nvim-{mode}.cast", [V, "--predict", mode, "tty"], nvim, lag="250", speed=(0.06, 0.11))
 
+if only in (None, "mosh"):
+    reset()
+    here = os.path.dirname(os.path.abspath(__file__))
+    record(f"{D}/../nvim-mosh.cast", [f"{here}/mosh-demo.sh"], nvim, lag="0",
+           speed=(0.06, 0.11))
+
+if only not in (None, "shell"):
+    sys.exit()
 reset()
 shell = [("wait", 2.0), ("type", "cd sh"), ("key", "\t"), ("wait", 0.5), ("key", "\r"), ("wait", 0.7),
          ("type", "ls"), ("key", "\r"), ("wait", 0.8),

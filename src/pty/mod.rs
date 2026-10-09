@@ -105,6 +105,14 @@ fn cell_bytes(screen: &vt100::Screen, row: u16, col: u16) -> String {
     let Some(cell) = screen.cell(row, col) else {
         return s;
     };
+    s += &sgr(cell);
+    let text = cell.contents();
+    s += if text.is_empty() { " " } else { text };
+    s
+}
+
+/// The SGR escape that sets up exactly this cell's look.
+fn sgr(cell: &vt100::Cell) -> String {
     let mut sgr = String::from("\x1b[0");
     if cell.bold() {
         sgr += ";1";
@@ -123,11 +131,7 @@ fn cell_bytes(screen: &vt100::Screen, row: u16, col: u16) -> String {
     }
     colour(cell.fgcolor(), 30, &mut sgr);
     colour(cell.bgcolor(), 40, &mut sgr);
-    s += &sgr;
-    s += "m";
-    let text = cell.contents();
-    s += if text.is_empty() { " " } else { text };
-    s
+    sgr + "m"
 }
 
 /// What's drawn on top of the real screen right now.
@@ -154,11 +158,17 @@ impl Overlay {
         let Some(&(last_r, last_c, _)) = guesses.last() else {
             return;
         };
-        out.extend(screen.attributes_formatted());
         for &(r, c, ch) in guesses {
-            out.extend(format!("\x1b[{};{}H{ch}", r + 1, c + 1).as_bytes());
+            // Look like the text it continues: the cell to the left (or the cell itself
+            // at the start of a line), not whatever the program last drew elsewhere.
+            let like = screen
+                .cell(r, c.saturating_sub(1))
+                .or_else(|| screen.cell(r, c));
+            let look = like.map(sgr).unwrap_or_else(|| "\x1b[0m".into());
+            out.extend(format!("\x1b[{};{}H{look}{ch}", r + 1, c + 1).as_bytes());
             self.cells.push((r, c));
         }
+        out.extend(screen.attributes_formatted()); // the program's own pen, as it left it
         // The cursor sits after the last guess, where the real one will end up.
         out.extend(format!("\x1b[{};{}H", last_r + 1, last_c + 2).as_bytes());
     }
