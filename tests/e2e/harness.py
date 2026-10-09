@@ -171,6 +171,14 @@ def run(*args, env=None, timeout=30, input=None):
     return p.returncode, p.stdout, p.stderr, time.time() - t
 
 
+class Screen(pyte.Screen):
+    """pyte, tolerant of private SGR sequences (vim sends ESC[>4;2m for modifyOtherKeys)."""
+
+    def select_graphic_rendition(self, *attrs, private=False, **kwargs):
+        if not private:
+            super().select_graphic_rendition(*attrs)
+
+
 class Term:
     """vald running in a pty, its screen rendered by pyte."""
 
@@ -182,7 +190,7 @@ class Term:
             if shell:
                 os.execv("/bin/bash", ["bash", "-c", argv])
             os.execv(VALD, [VALD, *argv])
-        self.screen = pyte.Screen(cols, rows)
+        self.screen = Screen(cols, rows)
         self.stream = pyte.ByteStream(self.screen)
         # answer status queries (cursor position etc.) the way a real terminal does
         self.screen.write_process_input = lambda d: os.write(self.fd, d.encode())

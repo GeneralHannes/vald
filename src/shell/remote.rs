@@ -121,9 +121,14 @@ pub fn launch() -> String {
 
 /// Reconnect to session `id` (its path without extension), replaying its output from
 /// byte `from` (0-based).
+///
+/// All in one `{ }` block: bash reads a whole block before running it. Otherwise the
+/// background `cat` (which forwards everything after the script to the session) could
+/// win the race for the script's own last lines and hand `exit` to the session.
 pub fn attach(id: &str, from: u64) -> String {
     format!(
-        r#"__vald_d={id}
+        r#"{{
+__vald_d={id}
 if ! [ -p "$__vald_d.in" ] || ! kill -0 "$(cat "$__vald_d.pid" 2>/dev/null)" 2>/dev/null; then printf '\036GONE\036\n'; exit; fi
 exec 2>/dev/null
 [ -f "$__vald_d.att" ] && kill $(cat "$__vald_d.att")
@@ -132,6 +137,7 @@ tail -c +{start} -f "$__vald_d.out" & __t=$!
 cat <&0 >"$__vald_d.in" & __c=$!
 echo "$$ $__t $__c" >"$__vald_d.att"
 wait $__c; kill $__t; exit
+}}
 "#,
         id = crate::link::sq(id),
         start = from + 1
@@ -251,6 +257,14 @@ mod tests {
             }]
         );
         assert_eq!(s.feed(b"\nnext"), vec![Msg::Out(b"next".to_vec())]); // its newline is eaten
+    }
+
+    #[test]
+    fn attach_is_one_block_so_cat_cannot_take_its_lines() {
+        let script = attach("/home/me/.cache/vald/s/1.2", 41);
+        assert!(script.starts_with("{\n") && script.trim_end().ends_with('}'));
+        assert!(script.contains("tail -c +42 -f"));
+        assert!(script.contains("__vald_d='/home/me/.cache/vald/s/1.2'"));
     }
 
     #[test]
