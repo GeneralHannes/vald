@@ -13,6 +13,7 @@ use std::process::{Child, Command, Stdio};
 use crate::config::{Host, home, state_dir};
 use crate::mux;
 
+#[derive(Clone)]
 pub struct Link {
     pub host: Host,
     persist: String,

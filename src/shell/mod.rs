@@ -24,16 +24,17 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::Stdio;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use crate::link::{Link, sq};
+use crate::link::{Handle, Link, sq};
 use crate::pty::{self, predict::Predict};
 use crate::term::{self, Delayed, Keyboard, RawMode, cols, put};
 use editor::{Editor, visible_width};
 use history::History;
 use keys::Key;
-use remote::{BOOT, Msg, Splitter, load_env, setup};
+use remote::{BOOT, Msg, Splitter, attach, launch, load_env, setup};
 
 /// Programs that take over the screen or read single keys.
 const NEEDS_TTY: &[&str] = &[
@@ -90,8 +91,92 @@ const REPLS: &[&str] = &[
 enum Ev {
     Input(Vec<u8>),
     Remote(Msg),
-    RemoteGone,
+    /// Output of the session, from connection number `cid`.
+    Bytes(u64, Vec<u8>),
+    /// Connection `cid` is bridged to the session in this folder (None: not resumable).
+    Attached(u64, Option<String>),
+    /// The session we tried to reattach to no longer exists on the host.
+    SessionGone(u64),
+    /// Connection `cid` ended.
+    Gone(u64),
+    /// The terminal was closed (or we were told to stop): end the session and go.
+    Hangup,
+    /// A reconnect attempt (connection `cid`) succeeded.
+    Reconnected(u64, ToBash, Handle),
     TtyDone,
+}
+
+/// Open a connection to the host and send `script` (then `then`) to its bash. A thread
+/// reads the connection: it waits for the bridge's hello (session folder) and then
+/// forwards the session's output as `Ev::Bytes`, tagged with `cid`.
+fn connect(
+    link: &Link,
+    script: &str,
+    then: &str,
+    cid: u64,
+    tx: Sender<Ev>,
+) -> io::Result<(ToBash, Handle)> {
+    let remote = link.open_pipes(BOOT)?;
+    let mut to = remote.to;
+    to.write_all(script.as_bytes())?;
+    to.write_all(then.as_bytes())?;
+    let lag = term::lag();
+    let to_bash = match lag {
+        Some(d) => ToBash::Late(Delayed::new(d, move |b: Vec<u8>| {
+            to.write_all(&b).and_then(|_| to.flush()).is_ok()
+        })),
+        None => ToBash::Now(to),
+    };
+    let mut from = remote.from;
+    thread::spawn(move || {
+        let t = tx.clone();
+        let late = lag.map(|d| Delayed::new(d, move |ev| t.send(ev).is_ok()));
+        let deliver = |ev: Ev| match &late {
+            Some(d) => d.send(ev),
+            None => tx.send(ev).is_ok(),
+        };
+        let mut chunk = [0u8; 16384];
+        let mut hello: Option<Vec<u8>> = Some(Vec::new());
+        while let Ok(n) = from.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let data = &chunk[..n];
+            if let Some(buf) = hello.as_mut() {
+                // Before the bridge's hello: \x1eS <dir>\x1e\n, or \x1eGONE\x1e\n.
+                buf.extend_from_slice(data);
+                let Some(end) = buf.windows(2).position(|w| w == b"\x1e\n") else {
+                    continue;
+                };
+                let line = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let start = line.rfind('\x1e').map(|i| i + 1).unwrap_or(0);
+                let body = &line[start..];
+                if body == "GONE" {
+                    deliver(Ev::SessionGone(cid));
+                    return;
+                }
+                let dir = body
+                    .strip_prefix("S ")
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(String::from);
+                if !deliver(Ev::Attached(cid, dir)) {
+                    return;
+                }
+                let rest = buf[end + 2..].to_vec();
+                hello = None;
+                if !rest.is_empty() && !deliver(Ev::Bytes(cid, rest)) {
+                    return;
+                }
+                continue;
+            }
+            if !deliver(Ev::Bytes(cid, data.to_vec())) {
+                return;
+            }
+        }
+        deliver(Ev::Gone(cid));
+    });
+    Ok((to_bash, remote.handle))
 }
 
 enum Mode {
@@ -192,7 +277,19 @@ impl ToBash {
 struct Session<'a> {
     link: &'a Link,
     tty_extra: &'a [String],
-    to_bash: ToBash,
+    /// None while disconnected; what's sent meanwhile waits in `outbox`.
+    to_bash: Option<ToBash>,
+    handle: Option<Handle>,
+    outbox: Vec<u8>,
+    /// Which connection is current; events from older ones are ignored.
+    cid: u64,
+    /// The session's folder on the host, if it can be resumed.
+    session_dir: Option<String>,
+    /// How many bytes of session output we've had: where a reattach resumes.
+    offset: u64,
+    splitter: Splitter,
+    /// We asked the session to end and are waiting for it to say so.
+    exiting: bool,
     mode: Mode,
     ed: Editor,
     history: History,
@@ -249,8 +346,93 @@ impl Session<'_> {
         let _ = so.flush();
     }
 
+    /// Send to the session; while disconnected it waits for the reconnect. Always true:
+    /// a broken connection shows up as `Ev::Gone`, which starts the reconnect.
     fn send(&mut self, text: &str) -> bool {
-        self.to_bash.send(text.as_bytes())
+        let sent = self
+            .to_bash
+            .as_mut()
+            .is_some_and(|t| t.send(text.as_bytes()));
+        if !sent {
+            self.outbox.extend_from_slice(text.as_bytes());
+        }
+        true
+    }
+
+    /// Print a dim note above the line being edited.
+    fn note(&mut self, text: &str) {
+        let s = self.ed.erase();
+        put(&format!("{s}\x1b[2m{text}\x1b[0m\r\n"));
+        self.last_out = b'\n';
+        if matches!(self.mode, Mode::Editing) {
+            self.redraw();
+        }
+    }
+
+    /// End the session for real: tell its shell to exit, then wait for it to say so.
+    fn finish(&mut self) -> bool {
+        if self.session_dir.is_none() || self.to_bash.is_none() {
+            if self.session_dir.is_some() {
+                put(&format!(
+                    "\x1b[2m(the session stays on {} until vald reconnects to it)\x1b[0m\r\n",
+                    self.link.host.name
+                ));
+            }
+            return false;
+        }
+        self.exiting = true;
+        self.mode = Mode::Running;
+        self.send("exit\n")
+    }
+
+    fn reconnect(&mut self) {
+        let Some(dir) = self.session_dir.clone() else {
+            return;
+        };
+        self.cid += 1;
+        let (cid, offset, tx, link) = (self.cid, self.offset, self.tx.clone(), self.link.clone());
+        thread::spawn(move || {
+            let waits = [0u64, 250, 500, 1000, 2000, 3000, 5000];
+            for i in 0.. {
+                thread::sleep(Duration::from_millis(waits[i.min(waits.len() - 1)]));
+                let script = attach(&dir, offset);
+                if let Ok((to, handle)) = connect(&link, &script, "", cid, tx.clone()) {
+                    let _ = tx.send(Ev::Reconnected(cid, to, handle));
+                    return;
+                }
+            }
+        });
+    }
+
+    /// The session ended on the host (reboot, killed): start a fresh one.
+    fn relaunch(&mut self) -> bool {
+        self.cid += 1;
+        self.splitter = Splitter::default();
+        self.offset = 0;
+        self.greeted = false;
+        self.session_dir = None;
+        self.dir = "~".into();
+        self.pid.clear();
+        match connect(
+            self.link,
+            &launch(),
+            &format!("export COLUMNS={}\n{}", cols(), setup()),
+            self.cid,
+            self.tx.clone(),
+        ) {
+            Ok((to, handle)) => {
+                self.to_bash = Some(to);
+                self.handle = Some(handle);
+                self.mode = Mode::Editing;
+                self.update_prompt();
+                self.redraw();
+                true
+            }
+            Err(_) => {
+                put("\x1b[2mcould not start a new session\x1b[0m\r\n");
+                false
+            }
+        }
     }
 
     /// Typed bytes while editing. Returns false to end the session.
@@ -297,7 +479,7 @@ impl Session<'_> {
                 }
                 Key::Ctrl('d') if self.ed.is_empty() => {
                     put("\r\n");
-                    return false;
+                    return self.finish();
                 }
                 Key::Ctrl('d') => self.ed.delete(),
                 Key::Tab => {
@@ -336,7 +518,7 @@ impl Session<'_> {
             return true;
         }
         if trimmed == "exit" || trimmed == "logout" {
-            return false;
+            return self.finish();
         }
         let line = line.trim_end().to_string();
         self.ed.remember(&line);
@@ -499,6 +681,84 @@ impl Session<'_> {
 
     fn event(&mut self, ev: Ev) -> bool {
         match ev {
+            Ev::Bytes(cid, data) => {
+                if cid != self.cid {
+                    return true;
+                }
+                self.offset += data.len() as u64;
+                for msg in self.splitter.feed(&data) {
+                    if !self.event(Ev::Remote(msg)) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Ev::Attached(cid, dir) => {
+                if cid == self.cid {
+                    if self.cid > 0 && dir.is_some() {
+                        self.note(&format!("reconnected to {}", self.link.host.name));
+                    }
+                    self.session_dir = dir;
+                }
+                true
+            }
+            Ev::Reconnected(cid, to, handle) => {
+                if cid != self.cid {
+                    handle.end();
+                    return true;
+                }
+                let mut to = to;
+                if !self.outbox.is_empty() {
+                    let waiting = std::mem::take(&mut self.outbox);
+                    to.send(&waiting);
+                }
+                self.to_bash = Some(to);
+                self.handle = Some(handle);
+                true
+            }
+            Ev::SessionGone(cid) => {
+                if cid != self.cid {
+                    return true;
+                }
+                self.note(&format!(
+                    "the session on {} has ended; starting a new one",
+                    self.link.host.name
+                ));
+                self.outbox.clear();
+                self.relaunch()
+            }
+            Ev::Gone(cid) => {
+                if cid != self.cid {
+                    return true;
+                }
+                self.to_bash = None;
+                if let Some(h) = self.handle.take() {
+                    h.end();
+                }
+                if self.exiting || self.session_dir.is_none() {
+                    put(&format!(
+                        "\r\n\x1b[2mconnection to {} closed\x1b[0m\r\n",
+                        self.link.host.name
+                    ));
+                    return false;
+                }
+                self.note(&format!(
+                    "connection to {} lost; reconnecting… (your typing is kept)",
+                    self.link.host.name
+                ));
+                self.reconnect();
+                true
+            }
+            Ev::Remote(Msg::Exit) => false,
+            Ev::Hangup => {
+                // Closing the window means "done": don't leave the shell running on the host.
+                if self.session_dir.is_some()
+                    && let Some(t) = self.to_bash.as_mut()
+                {
+                    t.send(b"exit\n");
+                }
+                false
+            }
             Ev::Input(bytes) => match self.mode {
                 Mode::Editing => self.typed(&bytes),
                 Mode::Running if bytes.contains(&3) => {
@@ -561,13 +821,6 @@ impl Session<'_> {
                 self.last_out = b'\n';
                 self.ready()
             }
-            Ev::RemoteGone => {
-                put(&format!(
-                    "\r\n\x1b[2mconnection to {} closed\x1b[0m\r\n",
-                    self.link.host.name
-                ));
-                false
-            }
         }
     }
 }
@@ -577,48 +830,24 @@ pub fn run(link: &Link, tty_extra: &[String], predict: Predict) -> Result<i32> {
         bail!("`vald sh` needs a terminal; use `vald run` in scripts");
     }
 
-    // One bash on the host, reading our lines (no remote terminal needed). Through the
-    // shared connection's socket when it's up; otherwise ssh, which also opens it.
-    let remote = link.open_pipes(BOOT).context("starting ssh")?;
-    let mut stdin = remote.to;
-    let from_bash = remote.from;
-    let handle = remote.handle;
-    let cols_now = cols();
-    stdin.write_all(format!("export COLUMNS={cols_now}\n{}", setup()).as_bytes())?;
-    let lag = term::lag();
-    let to_bash = match lag {
-        Some(d) => ToBash::Late(Delayed::new(d, move |b: Vec<u8>| {
-            stdin.write_all(&b).and_then(|_| stdin.flush()).is_ok()
-        })),
-        None => ToBash::Now(stdin),
-    };
-
+    // A session on the host, reachable again if the connection drops (see remote::LAUNCH).
+    // Through the shared connection's socket when it's up; otherwise ssh, which opens it.
     let (tx, rx) = mpsc::channel();
-    let tx_remote = tx.clone();
-    thread::spawn(move || {
-        let mut from_bash = from_bash;
-        let mut splitter = Splitter::default();
-        let mut chunk = [0u8; 16384];
-        let t = tx_remote.clone();
-        let late = lag.map(|d| Delayed::new(d, move |ev| t.send(ev).is_ok()));
-        let deliver = |ev: Ev| match &late {
-            Some(d) => d.send(ev),
-            None => tx_remote.send(ev).is_ok(),
-        };
-        while let Ok(n) = from_bash.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            for msg in splitter.feed(&chunk[..n]) {
-                if !deliver(Ev::Remote(msg)) {
-                    return;
-                }
-            }
-        }
-        deliver(Ev::RemoteGone);
-    });
+    let cols_now = cols();
+    let (to_bash, handle) = connect(
+        link,
+        &launch(),
+        &format!("export COLUMNS={cols_now}\n{}", setup()),
+        0,
+        tx.clone(),
+    )
+    .context("starting ssh")?;
     let tx_keys = tx.clone();
     let keyboard = Keyboard::spawn(move |b| tx_keys.send(Ev::Input(b)).is_ok());
+    let tx_hup = tx.clone();
+    term::on_hangup_or_term(move || {
+        let _ = tx_hup.send(Ev::Hangup);
+    });
 
     let raw = RawMode::on()?;
 
@@ -628,7 +857,14 @@ pub fn run(link: &Link, tty_extra: &[String], predict: Predict) -> Result<i32> {
     let mut s = Session {
         link,
         tty_extra,
-        to_bash,
+        to_bash: Some(to_bash),
+        handle: Some(handle),
+        outbox: Vec::new(),
+        cid: 0,
+        session_dir: None,
+        offset: 0,
+        splitter: Splitter::default(),
+        exiting: false,
         mode: Mode::Editing,
         ed,
         history,
@@ -661,8 +897,11 @@ pub fn run(link: &Link, tty_extra: &[String], predict: Predict) -> Result<i32> {
         }
     }
 
-    drop(s); // restores the terminal, closes bash's input so it exits
-    handle.end();
+    let handle = s.handle.take();
+    drop(s); // restores the terminal, closes the bridge's input
+    if let Some(h) = handle {
+        h.end();
+    }
     Ok(0)
 }
 

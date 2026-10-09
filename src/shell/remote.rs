@@ -32,7 +32,7 @@ __vald_save() {
   find "${__c%/*}" -name 'login-env.*' -mmin +1 -delete 2>/dev/null
   {
     "$SHELL" -lc 'exec bash --noprofile --norc -c "export -p"' </dev/null 2>/dev/null |
-      grep -Ev '^declare -x (SSH_[A-Z_]*|PWD|OLDPWD|SHLVL|_|TERM|COLUMNS|LINES|XDG_SESSION_[A-Z_]*)(=|$)'
+      grep -Ev '^declare -x (SSH_[A-Z_]*|PWD|OLDPWD|SHLVL|_|TERM|COLUMNS|LINES|XDG_SESSION_[A-Z_]*|__vald[A-Za-z_]*)(=|$)'
     if ls --color=always / >/dev/null 2>&1; then echo "alias ls='ls -C --color=always'"; else echo "alias ls='ls -C -G'"; fi
     echo "__vald_saved=$(date +%s)"
   } >"$__c.$$" && mv "$__c.$$" "$__c"
@@ -54,26 +54,95 @@ __vald_complete() {
   done
   printf '\036C\036\n'
 }
+[ -n "$__vald_d" ] && trap 'printf "\036EXIT\036\n"; rm -f "$__vald_d.in" "$__vald_d.out" "$__vald_d.pid" "$__vald_d.att"' EXIT
 cd ~
 printf '\036INIT %s %s\036\n' "$$" "$HOME"
 printf '\036%d %s\036\n' 0 "$PWD"
 if [ -z "$EPOCHSECONDS" ] || [ $((EPOCHSECONDS - ${__vald_saved:-0})) -gt 600 ]; then (__vald_save &) >/dev/null 2>&1 </dev/null; fi
+# Tidy up old sessions: ones whose shell is gone, and ones abandoned for a day (nobody
+# attached, nothing printed in 24 h: vald was killed and never came back).
+[ -n "$__vald_d" ] && ( for __p in "${__vald_d%/*}"/*.pid; do
+    __o=${__p%.pid}; __k=$(cat "$__p" 2>/dev/null)
+    if ! kill -0 "$__k" 2>/dev/null; then rm -f "$__o".*
+    elif ! kill -0 "$(cat "$__o.att" 2>/dev/null)" 2>/dev/null && [ -n "$(find "$__o.out" -mmin +1440 2>/dev/null)" ]; then kill "$__k"; rm -f "$__o".*; fi
+  done & ) >/dev/null 2>&1 </dev/null
 "#;
 
 pub fn setup() -> String {
     SETUP.replace("__CACHE__", ENV_CACHE)
 }
 
+/// Where sessions live on the host. Session `X` is a few files: `X.in` (a FIFO its shell
+/// reads), `X.out` (everything it prints, appended), `X.pid` (its shell) and `X.att` (the
+/// bridge currently attached).
+const SESSIONS: &str = r#""${XDG_CACHE_HOME:-$HOME/.cache}/vald/s""#;
+
+/// Sent first, to the plain bash that ssh started: it makes the session and then becomes
+/// the bridge between our connection and it.
+///
+/// The session's shell runs detached, reading commands from a FIFO it holds open for
+/// writing too, so it never sees end-of-file: when the connection drops, it just waits.
+/// Everything it prints goes to a file. The bridge is `cat` (us → FIFO) and `tail -f`
+/// (file → us); reconnecting means a new bridge from the byte we last saw (`attach`).
+/// If the FIFO can't be made, this bash runs the session itself, unresumable.
+///
+/// Every command here is on the startup path, so it starts as few programs as it can:
+/// mkdir only the first time, bash's own `trap` instead of nohup, and the tidy-up of
+/// old sessions happens later, in the background (see SETUP). Nothing may follow `fi`:
+/// bash reads the whole `if` before running it, and `cat` takes over the input after.
+const LAUNCH: &str = r#"umask 077; __s=__SESSIONS__; __vald_d="$__s/$$.$RANDOM"
+if { [ -d "$__s" ] || mkdir -p "$__s"; } && mkfifo "$__vald_d.in" && : >"$__vald_d.out"; then
+  # set -m: a plain background job starts with Ctrl-C ignored, which every command run
+  # in the session would inherit; with job control on it doesn't.
+  set -m; ( trap '' HUP; export __vald_d; exec bash --noprofile --norc 0<>"$__vald_d.in" >>"$__vald_d.out" 2>&1 ) & set +m
+  echo $! >"$__vald_d.pid"; echo $$ >"$__vald_d.att"
+  printf '\036S %s\036\n' "$__vald_d"
+  tail -c +1 -f "$__vald_d.out" & __t=$!
+  cat >"$__vald_d.in"; kill $__t 2>/dev/null; exit
+else
+  printf '\036S \036\n'
+fi
+"#;
+
 /// Shell code that loads the saved login environment, if there is one.
 pub fn load_env() -> String {
     format!("[ -r {ENV_CACHE} ] && . {ENV_CACHE} 2>/dev/null")
 }
 
+pub fn launch() -> String {
+    LAUNCH.replace("__SESSIONS__", SESSIONS)
+}
+
+/// Reconnect to session `id` (its path without extension), replaying its output from
+/// byte `from` (0-based).
+pub fn attach(id: &str, from: u64) -> String {
+    format!(
+        r#"__vald_d={id}
+if ! [ -p "$__vald_d.in" ] || ! kill -0 "$(cat "$__vald_d.pid" 2>/dev/null)" 2>/dev/null; then printf '\036GONE\036\n'; exit; fi
+[ -f "$__vald_d.att" ] && {{ pkill -P "$(cat "$__vald_d.att")" 2>/dev/null; kill "$(cat "$__vald_d.att")" 2>/dev/null; }}
+echo $$ >"$__vald_d.att"
+printf '\036S %s\036\n' "$__vald_d"
+tail -c +{start} -f "$__vald_d.out" & __t=$!
+cat >"$__vald_d.in"; kill $__t 2>/dev/null; exit
+"#,
+        id = crate::link::sq(id),
+        start = from + 1
+    )
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Msg {
     Out(Vec<u8>),
-    Init { pid: String, home: String },
-    Done { code: i32, dir: String },
+    /// The session's shell has ended (it ran `exit`).
+    Exit,
+    Init {
+        pid: String,
+        home: String,
+    },
+    Done {
+        code: i32,
+        dir: String,
+    },
     Completed,
 }
 
@@ -124,6 +193,9 @@ impl Splitter {
 fn parse_marker(body: &str) -> Msg {
     if body == "C" {
         return Msg::Completed;
+    }
+    if body == "EXIT" {
+        return Msg::Exit;
     }
     if let Some(rest) = body.strip_prefix("INIT ") {
         let (pid, home) = rest.split_once(' ').unwrap_or((rest, ""));

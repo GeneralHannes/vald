@@ -186,3 +186,35 @@ impl<T: Send + 'static> Delayed<T> {
             .is_ok()
     }
 }
+
+/// Where the hang-up handler writes, or -1.
+static HANGUP_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn on_hangup(_: libc::c_int) {
+    let fd = HANGUP_FD.load(std::sync::atomic::Ordering::SeqCst);
+    if fd >= 0 {
+        unsafe { libc::write(fd, b"h".as_ptr().cast(), 1) };
+    }
+}
+
+/// Call `then` (once, on its own thread) when the terminal goes away (SIGHUP: the
+/// window was closed) or we're asked to stop (SIGTERM).
+pub fn on_hangup_or_term(then: impl FnOnce() + Send + 'static) {
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    HANGUP_FD.store(fds[1], std::sync::atomic::Ordering::SeqCst);
+    let handler = on_hangup as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    unsafe {
+        libc::signal(libc::SIGHUP, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+    let read = fds[0];
+    thread::spawn(move || {
+        let mut b = [0u8; 1];
+        if unsafe { libc::read(read, b.as_mut_ptr().cast(), 1) } > 0 {
+            then();
+        }
+    });
+}
