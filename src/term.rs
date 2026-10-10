@@ -35,18 +35,30 @@ impl Drop for RawMode {
     }
 }
 
-/// (columns, rows)
-pub fn size() -> (u16, u16) {
+/// The terminal's size: columns and rows, and its size in pixels when the terminal says
+/// (programs on the other side use that to scale images, e.g. a fastfetch logo).
+pub fn window() -> libc::winsize {
     for fd in [1, 0, 2] {
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0
             && ws.ws_col > 0
             && ws.ws_row > 0
         {
-            return (ws.ws_col, ws.ws_row);
+            return ws;
         }
     }
-    (80, 24)
+    libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+/// (columns, rows)
+pub fn size() -> (u16, u16) {
+    let ws = window();
+    (ws.ws_col, ws.ws_row)
 }
 
 pub fn cols() -> usize {

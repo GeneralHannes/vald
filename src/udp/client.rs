@@ -356,6 +356,11 @@ pub fn run(link: &Link, command: Option<&str>, mode: Predict) -> Result<i32> {
     let keyboard = Keyboard::spawn(move |b| tx_keys.send(Ev::Key(b)).is_ok());
     let tx_winch = tx.clone();
     let winch = Winch::listen(move || tx_winch.send(Ev::Resize).is_ok());
+    // A resize while we were starting (a new window still settling on its size, a laptop
+    // screen vs. an external one) came before anyone was listening: look once more now.
+    if term::size() != (cols, rows) {
+        let _ = tx.send(Ev::Resize);
+    }
 
     let raw = RawMode::on()?;
     term::put("\x1b[?1049h\x1b[H\x1b[2J");

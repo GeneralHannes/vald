@@ -111,7 +111,7 @@ pub fn serve(args: Args) -> Result<i32> {
     }
     cmd.env("TERM", &args.term);
     let (mut child, master) =
-        spawn_in_pty(cmd, args.cols, args.rows).context("starting the shell")?;
+        spawn_in_pty(cmd, winsize(args.cols, args.rows)).context("starting the shell")?;
     let mut from_pty = master.try_clone()?;
     let mut to_pty = master;
     unsafe {

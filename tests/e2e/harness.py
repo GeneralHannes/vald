@@ -198,8 +198,8 @@ class Term:
         self.raw = b""
         self.alive = True
 
-    def resize(self, cols, rows):
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    def resize(self, cols, rows, xpx=0, ypx=0):
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, xpx, ypx))
         self.screen.resize(rows, cols)
 
     def pump(self, t=0.2):

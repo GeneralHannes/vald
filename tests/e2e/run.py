@@ -273,6 +273,44 @@ def tty():
     check("exit ends vald tty", not t.alive or t.wait_for("^$", 0.1), "")
     t.close()
 
+    section("tty: a resize while vald is still starting")
+    t = Term(["tty", "--", PLAIN])
+    t.resize(110, 33)  # at once: before vald can be listening for it
+    check("remote shell prompt", t.wait_for(r"(?m)^TT\$", 20), t.text()[-200:])
+    t.type("stty size")
+    t.send("\r", 0.6)
+    check("the remote side gets the size the window settled on", t.wait_for("33 110", 3), t.text()[-120:])
+    # the window's size in pixels too: what an image (a fastfetch logo) is scaled to
+    t.resize(110, 33, 1540, 990)
+    t.pump(0.6)
+    t.type("python3 -c 'import fcntl,struct,termios;print(\"px\",*struct.unpack(\"HHHH\",fcntl.ioctl(0,termios.TIOCGWINSZ,bytes(8)))[2:])'")
+    t.send("\r", 0.8)
+    check("the size in pixels reaches the remote side", t.wait_for("px 1540 990", 3), t.text()[-160:])
+    t.type("exit")
+    t.send("\r", 1.0)
+    t.close()
+
+    section("tty: typing fast and backspacing over a slow link")
+    t = Term(["tty", "--", PLAIN], env=dict(ENV, VALD_LAG_MS="150"))
+    check("remote shell prompt", t.wait_for(r"(?m)^TT\$", 20), t.text()[-200:])
+    t.type("echo ok", gap=0.25)  # learn the round trip; the epoch earns trust
+    t.pump(0.5)
+    for k in "xyz\x7f\x7f\x7f":  # 15 ms apart, like fast typing: each echo comes back on its own
+        t.send(k, 0.015)
+    came_back = []
+    end = time.time() + 0.8
+    while time.time() < end:
+        t.pump(0.01)
+        line = next((l for l in t.text().splitlines() if l.startswith("TT$ echo ok")), "")
+        if any(ch in line[len("TT$ echo ok"):] for ch in "xyz"):
+            came_back.append(line)
+    check("erased letters never come back on screen", not came_back, came_back[:1])
+    t.send("\r", 0.8)
+    check("and the command is what was left", t.wait_for(r"\nok\n", 3), t.text()[-120:])
+    t.type("exit")
+    t.send("\r", 1.0)
+    t.close()
+
     section("tty: terminal restored after exit, and after a dropped connection")
     t = Term(cooked_mode_after(f"{VALD} tty -- \"{PLAIN}\""), shell=True)
     t.wait_for(r"TT\$", 20)

@@ -98,11 +98,14 @@ pub(crate) fn winsize(cols: u16, rows: u16) -> libc::winsize {
     }
 }
 
+fn same(a: &libc::winsize, b: &libc::winsize) -> bool {
+    (a.ws_col, a.ws_row, a.ws_xpixel, a.ws_ypixel) == (b.ws_col, b.ws_row, b.ws_xpixel, b.ws_ypixel)
+}
+
 /// Start `cmd` with a fresh pseudo-terminal as its controlling terminal.
 /// Returns the child and our end (the "master") of the pty.
-pub(crate) fn spawn_in_pty(mut cmd: Command, cols: u16, rows: u16) -> Result<(Child, File)> {
+pub(crate) fn spawn_in_pty(mut cmd: Command, mut ws: libc::winsize) -> Result<(Child, File)> {
     let (mut master, mut slave) = (0, 0);
-    let mut ws = winsize(cols, rows);
     let rc = unsafe {
         libc::openpty(
             &mut master,
@@ -254,13 +257,14 @@ pub struct Finished {
 /// Run `script` on the host (or a login shell if None) in a real terminal, with
 /// predictive echo.
 pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished> {
-    let (cols, rows) = term::size();
+    let window = term::window();
+    let (cols, rows) = (window.ws_col, window.ws_row);
     let cmd = match (script, link.is_local()) {
         (Some(s), _) => link.script(&["-t", "-q"], s),
         (None, true) => Command::new(std::env::var("SHELL").unwrap_or_else(|_| "sh".into())),
         (None, false) => link.ssh(&["-t", "-q"]),
     };
-    let (mut child, master) = spawn_in_pty(cmd, cols, rows)?;
+    let (mut child, master) = spawn_in_pty(cmd, window)?;
     let to_pty = master.try_clone()?;
     let mut from_pty = master.try_clone()?;
     let lag = term::lag();
@@ -313,12 +317,17 @@ pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished>
 
     let tx_winch = tx.clone();
     let winch = Winch::listen(move || tx_winch.send(Ev::Resize).is_ok());
+    // A resize while we were starting (a new window still settling on its size, a laptop
+    // screen vs. an external one) came before anyone was listening: look once more now.
+    if !same(&term::window(), &window) {
+        let _ = tx.send(Ev::Resize);
+    }
     let raw = RawMode::on()?;
     let mut parser = vt100::Parser::new(rows, cols, 0);
     let mut ground = Ground::default();
     let mut predictor = Predictor::new(mode);
     let mut overlay = Overlay::default();
-    let mut size = (cols, rows);
+    let mut size = window;
     let mut leftover = Vec::new();
 
     loop {
@@ -368,20 +377,21 @@ pub fn run(link: &Link, script: Option<&str>, mode: Predict) -> Result<Finished>
             }
             Ok(Ev::Closed) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(Ev::Resize) => {
-                let now_size = term::size();
-                if now_size != size {
+                // Pixels count too: the same columns on a sharper screen (the laptop's own
+                // vs. an external display) is a different size to a program drawing images.
+                let now_size = term::window();
+                if !same(&now_size, &size) {
                     overlay.erase(parser.screen(), &mut out);
                     size = now_size;
-                    let ws = winsize(size.0, size.1);
                     // The pty passes the new size on to ssh, which tells the other side.
                     unsafe {
                         libc::ioctl(
                             std::os::fd::AsRawFd::as_raw_fd(&master),
                             libc::TIOCSWINSZ,
-                            &ws,
+                            &size,
                         )
                     };
-                    parser.screen_mut().set_size(size.1, size.0);
+                    parser.screen_mut().set_size(size.ws_row, size.ws_col);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {

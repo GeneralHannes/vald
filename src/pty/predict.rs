@@ -46,6 +46,10 @@ enum Kind {
     Erase,
     /// The cursor will be here (an arrow key).
     Move,
+    /// This character was typed and taken back before its echo came: the cell will show
+    /// it (`true` once it has) and then be blank again. Drawn blank throughout, so typing
+    /// fast and backspacing never brings a letter back for a moment.
+    Unput(char, bool),
 }
 
 #[derive(Debug, Clone)]
@@ -190,14 +194,27 @@ impl Predictor {
     }
 
     fn backspace(&mut self, screen: &vt100::Screen, now: Instant) {
-        // Un-type our own last guess, if that's what's right before the cursor.
-        if let Some(g) = self.guesses.last()
+        // Un-type our own last letter, if that's what's right before the cursor (letters
+        // already taken back in between don't count). Its echo is still on the way, so the
+        // guess stays, as "shown, then blank", rather than going: otherwise the late echo
+        // would put the letter back on screen until the Backspace's own echo removes it.
+        let last = self
+            .guesses
+            .iter()
+            .rposition(|g| !matches!(g.kind, Kind::Unput(..)) || g.epoch != self.epoch);
+        if let Some(i) = last
+            && let g = &mut self.guesses[i]
             && g.epoch == self.epoch
-            && matches!(g.kind, Kind::Put(_))
             && self.cursor == Some((g.row, g.col + 1))
+            && let Kind::Put(ch) = g.kind
         {
             let (row, col) = (g.row, g.col);
-            self.guesses.pop();
+            if g.already {
+                self.guesses.remove(i); // the screen showed it anyway: nothing to hide
+            } else {
+                g.kind = Kind::Unput(ch, false);
+                g.at = now;
+            }
             self.cursor = Some((row, col));
             return;
         }
@@ -270,18 +287,45 @@ impl Predictor {
         let timeout = self.timeout();
         // Long: on a badly lossy TCP link a resend can hold the echo up for seconds.
         let trusted_timeout = (timeout * 4).max(Duration::from_millis(3000));
+        for g in &mut self.guesses {
+            if let Kind::Unput(ch, seen) = &mut g.kind
+                && screen
+                    .cell(g.row, g.col)
+                    .is_some_and(|c| c.contents().chars().eq(std::iter::once(*ch)))
+            {
+                *seen = true;
+            }
+        }
         let mut confirmed = Vec::new();
         let mut neutral = Vec::new();
         let mut failed = BTreeSet::new();
+        // While a taken-back letter's echo is still due, the screen is behind our typing:
+        // what it shows says nothing about the guesses that come after.
+        let mut behind = false;
         for (i, g) in self.guesses.iter().enumerate() {
+            if let Kind::Unput(ch, seen) = g.kind {
+                let cell = screen.cell(g.row, g.col);
+                let showing = cell.is_some_and(|c| c.contents().chars().eq(std::iter::once(ch)));
+                let late = now.duration_since(g.at) > timeout;
+                // done: shown and blank again; or something else is there (the screen
+                // wins); or the echo never visibly came (all of it in one go) and time's up
+                if (seen && blank(cell)) || (!showing && !blank(cell)) || late {
+                    neutral.push(i);
+                } else {
+                    behind = true;
+                }
+                continue;
+            }
             let cell = screen.cell(g.row, g.col);
             let matches = match g.kind {
                 Kind::Put(ch) => cell.is_some_and(|c| c.contents().chars().eq(std::iter::once(ch))),
                 Kind::Erase => blank(cell),
                 Kind::Move => (cur_row, cur_col) == (g.row, g.col),
+                Kind::Unput(..) => unreachable!(),
             };
             // The cursor went past this cell, or left its row, without our letter there.
             let contradicted = settled
+                && !behind
                 && !matches
                 && matches!(g.kind, Kind::Put(_) | Kind::Erase)
                 && (cur_col > g.col || cur_row != g.row);
@@ -372,7 +416,7 @@ impl Predictor {
             .filter(|g| self.trusted.contains(&g.epoch))
             .filter_map(|g| match g.kind {
                 Kind::Put(ch) => Some((g.row, g.col, ch)),
-                Kind::Erase => Some((g.row, g.col, ' ')),
+                Kind::Erase | Kind::Unput(..) => Some((g.row, g.col, ' ')),
                 Kind::Move => None,
             })
             .collect()
@@ -588,6 +632,70 @@ mod tests {
         assert!(pr.visible().is_empty());
     }
 
+    /// What the user sees: the real screen with our guesses drawn on top.
+    fn seen(p: &vt100::Parser, pr: &Predictor) -> String {
+        let mut row: Vec<char> = (0..20)
+            .map(|c| {
+                p.screen()
+                    .cell(0, c)
+                    .map_or(' ', |x| x.contents().chars().next().unwrap_or(' '))
+            })
+            .collect();
+        for (r, c, ch) in pr.visible() {
+            if r == 0 {
+                row[c as usize] = ch;
+            }
+        }
+        row.into_iter().collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn fast_backspace_never_brings_a_letter_back() {
+        // Type "bc" and erase both before any echo arrives; the echoes then trickle in in
+        // order. At no point may b or c reappear.
+        let t = Instant::now();
+        let mut p = screen(b"$ ");
+        let mut pr = Predictor::new(Predict::Always);
+        pr.typed(b"a", p.screen(), t);
+        p.process(b"a");
+        pr.output(p.screen(), t + ms(80)); // trusted
+        pr.typed(b"bc\x7f\x7f", p.screen(), t + ms(90));
+        assert_eq!(seen(&p, &pr), "$ a");
+        for (i, echo) in [&b"b"[..], b"c", b"\x08 \x08", b"\x08 \x08"]
+            .iter()
+            .enumerate()
+        {
+            p.process(echo);
+            pr.output(p.screen(), t + ms(170 + i as u64 * 5));
+            assert_eq!(seen(&p, &pr), "$ a", "after echo {i}");
+        }
+        assert!(!pr.pending(), "everything settled");
+        // and typing goes on instantly
+        pr.typed(b"d", p.screen(), t + ms(200));
+        assert_eq!(seen(&p, &pr), "$ ad");
+    }
+
+    #[test]
+    fn retyping_over_a_taken_back_letter() {
+        // "c", Backspace, "d" typed fast: the echo of c arrives first and must neither show
+        // nor count as proof that the guess d was wrong.
+        let t = Instant::now();
+        let mut p = screen(b"$ ");
+        let mut pr = Predictor::new(Predict::Always);
+        pr.typed(b"a", p.screen(), t);
+        p.process(b"a");
+        pr.output(p.screen(), t + ms(80));
+        pr.typed(b"c\x7fd", p.screen(), t + ms(90));
+        assert_eq!(seen(&p, &pr), "$ ad");
+        p.process(b"c");
+        pr.output(p.screen(), t + ms(170));
+        assert_eq!(seen(&p, &pr), "$ ad");
+        p.process(b"\x08 \x08d");
+        pr.output(p.screen(), t + ms(175));
+        assert_eq!(seen(&p, &pr), "$ ad");
+        assert!(!pr.pending());
+    }
+
     #[test]
     fn backspace_takes_back_a_guess() {
         let t = Instant::now();
@@ -598,7 +706,8 @@ mod tests {
         pr.output(p.screen(), t + ms(80));
         pr.typed(b"bc\x7f", p.screen(), t + ms(90));
         let shown: String = pr.visible().iter().map(|v| v.2).collect();
-        assert_eq!(shown, "b");
+        assert_eq!(shown, "b "); // c's cell is held blank until its late echo has come and gone
+        assert_eq!(pr.visible_cursor(), Some((0, 4)));
     }
 
     #[test]
