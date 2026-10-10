@@ -3,6 +3,8 @@
 //! Drawing knows about line wrapping and wide characters, so a long command that spills
 //! onto a second row still redraws cleanly and the cursor lands in the right place.
 
+use std::fmt::Write;
+
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Default)]
@@ -59,7 +61,7 @@ impl Editor {
         let cols = cols.max(1);
         let mut s = String::new();
         if self.cursor_row > 0 {
-            s += &format!("\x1b[{}A", self.cursor_row);
+            let _ = write!(s, "\x1b[{}A", self.cursor_row);
         }
         s += "\r\x1b[J";
         s += prompt;
@@ -73,11 +75,11 @@ impl Editor {
         }
         let (end_row, row, col) = (total / cols, at / cols, at % cols);
         if end_row > row {
-            s += &format!("\x1b[{}A", end_row - row);
+            let _ = write!(s, "\x1b[{}A", end_row - row);
         }
         s += "\r";
         if col > 0 {
-            s += &format!("\x1b[{col}C");
+            let _ = write!(s, "\x1b[{col}C");
         }
         self.cursor_row = row;
         s
@@ -107,7 +109,7 @@ impl Editor {
         };
         let mut s = String::new();
         if end_row > self.cursor_row {
-            s += &format!("\x1b[{}B", end_row - self.cursor_row);
+            let _ = write!(s, "\x1b[{}B", end_row - self.cursor_row);
         }
         s += "\r\n";
         self.cursor_row = 0;
@@ -123,7 +125,7 @@ impl Editor {
     pub fn erase(&mut self) -> String {
         let mut s = String::new();
         if self.cursor_row > 0 {
-            s += &format!("\x1b[{}A", self.cursor_row);
+            let _ = write!(s, "\x1b[{}A", self.cursor_row);
         }
         s += "\r\x1b[J";
         self.cursor_row = 0;

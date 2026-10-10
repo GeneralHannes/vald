@@ -28,25 +28,8 @@ const HEARTBEAT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_secs(3);
 const FIRST_CONTACT: Duration = Duration::from_secs(10);
 
-/// VALD_CLIENT_LOG=/path appends what the client sees, for debugging.
 fn log(msg: impl FnOnce() -> String) {
-    if let Some(path) = std::env::var_os("VALD_CLIENT_LOG")
-        && let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-    {
-        let _ = writeln!(
-            f,
-            "{:?} {}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-                % 100_000,
-            msg()
-        );
-    }
+    crate::term::debug_log("VALD_CLIENT_LOG", msg);
 }
 
 enum Ev {
@@ -81,7 +64,8 @@ fn start_server(
     let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
     let mut args = format!("__server --rows {rows} --cols {cols} --term {}", sq(&term));
     if let Some(c) = command {
-        args += &format!(" -- {}", sq(c));
+        args.push_str(" -- ");
+        args.push_str(&sq(c));
     }
     let find = format!(
         r#"v={version}; d="${{XDG_CACHE_HOME:-$HOME/.cache}}/vald/bin"; p="$d/vald-$v-$(uname -s)-$(uname -m)"
@@ -322,7 +306,7 @@ impl Client {
             format!(" vald: no contact with {host} for {secs} s; still trying (Ctrl-^ . to quit) ");
         let width = self.size.0 as usize;
         let text: String = text.chars().take(width).collect();
-        out.extend(format!("\x1b7\x1b[1;1H\x1b[0;7m{text:<width$}\x1b[0m\x1b8").as_bytes());
+        let _ = write!(out, "\x1b7\x1b[1;1H\x1b[0;7m{text:<width$}\x1b[0m\x1b8");
         out.extend(self.parser.screen().attributes_formatted());
         self.notice_shown = true;
     }
@@ -334,7 +318,7 @@ impl Client {
         }
         out.extend(screen.attributes_formatted());
         let (r, c) = screen.cursor_position();
-        out.extend(format!("\x1b[{};{}H", r + 1, c + 1).as_bytes());
+        let _ = write!(out, "\x1b[{};{}H", r + 1, c + 1);
         self.notice_shown = false;
     }
 }

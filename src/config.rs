@@ -96,7 +96,7 @@ fn default_persist() -> String {
 }
 
 pub fn home() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    std::env::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// $XDG_CONFIG_HOME/vald, else ~/.config/vald: the same place on Linux and macOS.

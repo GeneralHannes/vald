@@ -59,13 +59,18 @@ cd ~
 printf '\036INIT %s %s\036\n' "$$" "$HOME"
 printf '\036%d %s\036\n' 0 "$PWD"
 if [ -z "$EPOCHSECONDS" ] || [ $((EPOCHSECONDS - ${__vald_saved:-0})) -gt 600 ]; then (__vald_save &) >/dev/null 2>&1 </dev/null; fi
-# Tidy up old sessions: ones whose shell is gone, and ones abandoned for a day (nobody
-# attached, nothing printed in 24 h: vald was killed and never came back).
-[ -n "$__vald_d" ] && ( for __p in "${__vald_d%/*}"/*.pid; do
-    __o=${__p%.pid}; __k=$(cat "$__p" 2>/dev/null)
-    if ! kill -0 "$__k" 2>/dev/null; then rm -f "$__o".*
-    elif ! kill -0 $(cut -d' ' -f1 "$__o.att" 2>/dev/null) 2>/dev/null && [ -n "$(find "$__o.out" -mmin +1440 2>/dev/null)" ]; then kill "$__k"; rm -f "$__o".*; fi
-  done & ) >/dev/null 2>&1 </dev/null
+# Tidy up old sessions, at most every 10 minutes: ones whose shell is gone, and ones
+# abandoned for a day (nobody attached, nothing printed in 24 h: vald was killed and
+# never came back). Bash built-ins only, apart from one find per abandoned candidate.
+__r="${__vald_d%/*}/.tidied"; __t=0; [ -r "$__r" ] && read -r __t <"$__r"
+if [ -n "$__vald_d" ] && { [ -z "$EPOCHSECONDS" ] || [ $((EPOCHSECONDS - ${__t:-0})) -gt 600 ]; }; then
+  echo "${EPOCHSECONDS:-0}" >"$__r"
+  ( for __p in "${__vald_d%/*}"/*.pid; do
+      __o=${__p%.pid}; __k=; __a=; read -r __k <"$__p"; read -r __a _ <"$__o.att"
+      if ! kill -0 "$__k" 2>/dev/null; then rm -f "$__o".*
+      elif ! kill -0 "$__a" 2>/dev/null && [ -n "$(find "$__o.out" -mmin +1440 2>/dev/null)" ]; then kill "$__k"; rm -f "$__o".*; fi
+    done & ) >/dev/null 2>&1 </dev/null
+fi
 "#;
 
 pub fn setup() -> String {

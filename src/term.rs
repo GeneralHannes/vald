@@ -8,25 +8,45 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 /// Raw mode: keys arrive one by one, nothing is echoed by the terminal itself, and
-/// Ctrl-C is just a byte. Dropping this restores the terminal.
-pub struct RawMode;
+/// Ctrl-C is just a byte. Dropping this puts the terminal back exactly as it was.
+pub struct RawMode(libc::termios);
 
 impl RawMode {
     pub fn on() -> Result<RawMode> {
-        crossterm::terminal::enable_raw_mode().context("switching the terminal to raw mode")?;
-        Ok(RawMode)
+        unsafe {
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut saved) != 0 {
+                return Err(io::Error::last_os_error()).context("reading the terminal's mode");
+            }
+            let mut raw = saved;
+            libc::cfmakeraw(&mut raw);
+            if libc::tcsetattr(0, libc::TCSANOW, &raw) != 0 {
+                return Err(io::Error::last_os_error())
+                    .context("switching the terminal to raw mode");
+            }
+            Ok(RawMode(saved))
+        }
     }
 }
 
 impl Drop for RawMode {
     fn drop(&mut self) {
-        let _ = crossterm::terminal::disable_raw_mode();
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.0) };
     }
 }
 
 /// (columns, rows)
 pub fn size() -> (u16, u16) {
-    crossterm::terminal::size().unwrap_or((80, 24))
+    for fd in [1, 0, 2] {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+        {
+            return (ws.ws_col, ws.ws_row);
+        }
+    }
+    (80, 24)
 }
 
 pub fn cols() -> usize {
@@ -217,4 +237,21 @@ pub fn on_hangup_or_term(then: impl FnOnce() + Send + 'static) {
             then();
         }
     });
+}
+
+/// Append a line to the file named by environment variable `var` (VALD_CLIENT_LOG,
+/// VALD_SERVER_LOG), if it's set. For debugging; costs nothing when it isn't.
+pub fn debug_log(var: &str, msg: impl FnOnce() -> String) {
+    if let Some(path) = std::env::var_os(var)
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let _ = writeln!(f, "{} {}", ms % 100_000, msg());
+    }
 }

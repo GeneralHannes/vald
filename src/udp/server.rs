@@ -78,16 +78,8 @@ fn daemonize() {
     }
 }
 
-/// VALD_SERVER_LOG=/path appends what the server sees, for debugging.
 fn log(msg: impl FnOnce() -> String) {
-    if let Some(path) = std::env::var_os("VALD_SERVER_LOG")
-        && let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-    {
-        let _ = writeln!(f, "{}", msg());
-    }
+    crate::term::debug_log("VALD_SERVER_LOG", msg);
 }
 
 pub fn serve(args: Args) -> Result<i32> {
@@ -342,7 +334,10 @@ pub struct State {
 
 impl State {
     pub fn new(key: [u8; 32], rows: u16, cols: u16) -> State {
-        let long_ago = Instant::now() - Duration::from_secs(3600);
+        // "Long ago", so the first frame goes out at once. checked_sub: on a machine booted
+        // less than an hour ago, the monotonic clock can't go back that far.
+        let now = Instant::now();
+        let long_ago = now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
         State {
             crypto: Crypto::new(&key, Dir::ToClient),
             parser: vt100::Parser::new(rows, cols, 0),

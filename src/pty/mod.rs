@@ -136,13 +136,14 @@ pub(crate) fn spawn_in_pty(mut cmd: Command, cols: u16, rows: u16) -> Result<(Ch
 
 /// SGR codes for a colour; `base` is 30 for foreground, 40 for background.
 fn colour(c: vt100::Color, base: u8, out: &mut String) {
-    match c {
-        vt100::Color::Default => out.push_str(&format!(";{}", base + 9)),
-        vt100::Color::Idx(n) if n < 8 => out.push_str(&format!(";{}", base + n)),
-        vt100::Color::Idx(n) if n < 16 => out.push_str(&format!(";{}", base + 60 + n - 8)),
-        vt100::Color::Idx(n) => out.push_str(&format!(";{};5;{n}", base + 8)),
-        vt100::Color::Rgb(r, g, b) => out.push_str(&format!(";{};2;{r};{g};{b}", base + 8)),
-    }
+    use std::fmt::Write;
+    let _ = match c {
+        vt100::Color::Default => write!(out, ";{}", base + 9),
+        vt100::Color::Idx(n) if n < 8 => write!(out, ";{}", base + n),
+        vt100::Color::Idx(n) if n < 16 => write!(out, ";{}", base + 60 + n - 8),
+        vt100::Color::Idx(n) => write!(out, ";{};5;{n}", base + 8),
+        vt100::Color::Rgb(r, g, b) => write!(out, ";{};2;{r};{g};{b}", base + 8),
+    };
 }
 
 /// The escape codes + text that draw one cell exactly as the real screen has it.
@@ -200,7 +201,7 @@ impl Overlay {
         self.moved = false;
         out.extend(screen.attributes_formatted());
         let (r, c) = screen.cursor_position();
-        out.extend(format!("\x1b[{};{}H", r + 1, c + 1).as_bytes());
+        let _ = write!(out, "\x1b[{};{}H", r + 1, c + 1);
     }
 
     pub(crate) fn draw(
@@ -220,13 +221,13 @@ impl Overlay {
                 .cell(r, c.saturating_sub(1))
                 .or_else(|| screen.cell(r, c));
             let look = like.map(sgr).unwrap_or_else(|| "\x1b[0m".into());
-            out.extend(format!("\x1b[{};{}H{look}{ch}", r + 1, c + 1).as_bytes());
+            let _ = write!(out, "\x1b[{};{}H{look}{ch}", r + 1, c + 1);
             self.cells.push((r, c));
         }
         out.extend(screen.attributes_formatted()); // the program's own pen, as it left it
         // The cursor goes where our guesses put it, or back where the real one is.
         let (r, c) = cursor.unwrap_or_else(|| screen.cursor_position());
-        out.extend(format!("\x1b[{};{}H", r + 1, c + 1).as_bytes());
+        let _ = write!(out, "\x1b[{};{}H", r + 1, c + 1);
         self.moved = true;
     }
 }

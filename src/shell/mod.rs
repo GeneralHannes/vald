@@ -15,12 +15,13 @@
 //! Full-screen programs (vim, htop, less, a sudo password prompt...) need every key
 //! live, so those run over a real ssh terminal instead, just for that one command.
 
+mod conn;
 mod editor;
 mod history;
 mod keys;
 mod remote;
 
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::Stdio;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
@@ -30,11 +31,12 @@ use anyhow::{Context, Result, bail};
 
 use crate::link::{Handle, Link, sq};
 use crate::pty::{self, predict::Predict};
-use crate::term::{self, Delayed, Keyboard, RawMode, cols, put};
+use crate::term::{self, Keyboard, RawMode, cols, put};
+use conn::{ToBash, connect};
 use editor::{Editor, visible_width};
 use history::History;
 use keys::Key;
-use remote::{BOOT, Msg, Splitter, attach, launch, load_env, setup};
+use remote::{Msg, Splitter, attach, launch, load_env, setup};
 
 /// Programs that take over the screen or read single keys.
 const NEEDS_TTY: &[&str] = &[
@@ -104,79 +106,6 @@ enum Ev {
     /// A reconnect attempt (connection `cid`) succeeded.
     Reconnected(u64, ToBash, Handle),
     TtyDone,
-}
-
-/// Open a connection to the host and send `script` (then `then`) to its bash. A thread
-/// reads the connection: it waits for the bridge's hello (session folder) and then
-/// forwards the session's output as `Ev::Bytes`, tagged with `cid`.
-fn connect(
-    link: &Link,
-    script: &str,
-    then: &str,
-    cid: u64,
-    tx: Sender<Ev>,
-) -> io::Result<(ToBash, Handle)> {
-    let remote = link.open_pipes(BOOT)?;
-    let mut to = remote.to;
-    to.write_all(script.as_bytes())?;
-    to.write_all(then.as_bytes())?;
-    let lag = term::lag();
-    let to_bash = match lag {
-        Some(d) => ToBash::Late(Delayed::new(d, move |b: Vec<u8>| {
-            to.write_all(&b).and_then(|_| to.flush()).is_ok()
-        })),
-        None => ToBash::Now(to),
-    };
-    let mut from = remote.from;
-    thread::spawn(move || {
-        let t = tx.clone();
-        let late = lag.map(|d| Delayed::new(d, move |ev| t.send(ev).is_ok()));
-        let deliver = |ev: Ev| match &late {
-            Some(d) => d.send(ev),
-            None => tx.send(ev).is_ok(),
-        };
-        let mut chunk = [0u8; 16384];
-        let mut hello: Option<Vec<u8>> = Some(Vec::new());
-        while let Ok(n) = from.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            let data = &chunk[..n];
-            if let Some(buf) = hello.as_mut() {
-                // Before the bridge's hello: \x1eS <dir>\x1e\n, or \x1eGONE\x1e\n.
-                buf.extend_from_slice(data);
-                let Some(end) = buf.windows(2).position(|w| w == b"\x1e\n") else {
-                    continue;
-                };
-                let line = String::from_utf8_lossy(&buf[..end]).into_owned();
-                let start = line.rfind('\x1e').map(|i| i + 1).unwrap_or(0);
-                let body = &line[start..];
-                if body == "GONE" {
-                    deliver(Ev::SessionGone(cid));
-                    return;
-                }
-                let dir = body
-                    .strip_prefix("S ")
-                    .map(str::trim)
-                    .filter(|d| !d.is_empty())
-                    .map(String::from);
-                if !deliver(Ev::Attached(cid, dir)) {
-                    return;
-                }
-                let rest = buf[end + 2..].to_vec();
-                hello = None;
-                if !rest.is_empty() && !deliver(Ev::Bytes(cid, rest)) {
-                    return;
-                }
-                continue;
-            }
-            if !deliver(Ev::Bytes(cid, data.to_vec())) {
-                return;
-            }
-        }
-        deliver(Ev::Gone(cid));
-    });
-    Ok((to_bash, remote.handle))
 }
 
 enum Mode {
@@ -257,21 +186,6 @@ fn common_prefix(items: &[String]) -> String {
         len -= 1;
     }
     first[..len].to_string()
-}
-
-/// The remote bash's input; with VALD_LAG_MS set, writes arrive late on purpose.
-enum ToBash {
-    Now(std::fs::File),
-    Late(Delayed<Vec<u8>>),
-}
-
-impl ToBash {
-    fn send(&mut self, b: &[u8]) -> bool {
-        match self {
-            ToBash::Now(w) => w.write_all(b).and_then(|_| w.flush()).is_ok(),
-            ToBash::Late(d) => d.send(b.to_vec()),
-        }
-    }
 }
 
 struct Session<'a> {
